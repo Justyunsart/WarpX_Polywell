@@ -1,0 +1,17 @@
+name: warpx-env
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.14
+  - matplotlib
+  - warpx=26.11
+  - openpmd-viewer
+  - pip
+  - pip:
+    - -e .
+
+# creation: conda env create -f environment.yml
+# update: conda env update -f environment.yml --prune
+
+# relies upon: pyproject.toml to install pip dependencies

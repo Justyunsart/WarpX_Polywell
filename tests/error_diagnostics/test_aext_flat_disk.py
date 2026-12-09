@@ -38,7 +38,6 @@ def _cartesian_ground_truth(axis, x, y, z, pos, R, I, B_ref):
     turns = 10
     rs = np.linspace(a, b, turns)
     B = np.zeros_like(B_ref)
-    print(B.shape)
     if axis not in ['x', 'y', 'z']:
         raise ValueError(axis)
     for r in rs:
@@ -59,7 +58,6 @@ def test_aphi_matches_ground_truth():
         X, Y, Z, dx, dy, dz, xs, ys, zs = _build_grid(n, L, L, L)
         Ax, Ay, Az = _A_single_n_turn_coil(X, Y, Z, axis, pos, I=I, a=a, b=b, n=turns)
         B = curlA(Ax, Ay, Az, dx, dy, dz)
-        print(B['x'].shape)
 
         i, j, k = n // 2 + 10, n // 2 + 5, n // 2 + 15  # interior, off-axis, away from wire
         x0, y0, z0 = X[i, j, k], Y[i, j, k], Z[i, j, k]
@@ -127,8 +125,6 @@ def test_matches_magpylib():
     #magpylib.show(collection)
     Bx_m, By_m, Bz_m = np.moveaxis(B_magpy, -1, 0)
 
-    print(X.shape, Bx_c.shape)
-    print(Y.shape, By_c.shape)
     fig, ax = plt.subplots(figsize=(6, 6))
     plt.streamplot(
         X[:, 32, 32], 

@@ -22,10 +22,10 @@ NUM_DIAGS = 100
 class SingleCoil3DConfig:
 
     # Stream params
-    n_stream:   float = 1e17     # m^-3
-    v_drift:    float = 4.38e5      # m/s, magnitude (flow toward -x)
-    T_e_eV:     float = 10.0       # electron fluid temperature
-    T_i_eV:     float = 10.0       # ion thermal spread on injection
+    n_stream:   float = 1e18     # m^-3
+    v_drift:    float = 1e5      # m/s, magnitude (flow toward -x)
+    T_e_eV:     float = 1000.0       # electron fluid temperature
+    T_i_eV:     float = 1000.0       # ion thermal spread on injection
 
     # Coil params (coil sits at x=0, axis along x)
     I:          float = 2.25e4       # A, reference current when using disk
@@ -34,14 +34,14 @@ class SingleCoil3DConfig:
     # Grid
     # Increasing L softens coil B-field anomaly (eps = dx = L / N)
     L:          float = 1.5        # m (half-extent, all axes)
-    N:          int   = 64          # cells per axis
+    N:          int   = 64        # cells per axis
 
     # Numerical stability (mirrors coil_2d.py)
     eta_bg:     float = 1.0e-7     # background resistivity (Ohm·m)
     eta_coil:   float = 1.0e3      # coil island resistivity (Ohm·m)
     eta_H:      float = 9.0e-6     # hyper-resistivity (Ohm·m^3)
     n_floor_frac: float = 0.05     # n_floor as fraction of n_stream
-    substeps:   int   = 100         # B-field substeps
+    substeps:   int   = 2         # B-field substeps
     gamma:      float = 5/3         # electron pressure closure constant 
 
     # disk vs ring configuration
@@ -63,6 +63,12 @@ class SingleCoil3DConfig:
     d_i:        float = field(init=False)   # ion inertial length
     dt:         float = field(init=False)   # outer timestep
     n_floor:    float = field(init=False)   # absolute density floor
+
+    # if wanting to test with no coil
+    no_coil:    bool = True
+
+    # whether to pre-fill with plasma population
+    prefill: bool = False
 
     def __post_init__(self):
         aext.POLYWELL_COILS = ['x',1,1]
@@ -139,7 +145,17 @@ class SingleCoil3DConfig:
         print(f"[beta_k @ B_ref (throat)]: {self.P_ram / p_B:.3f}")
         print(f"[beta_tot @ B_ref (throat)]: {(self.P_th + self.P_ram) / p_B:.3f}")
 
+        lambda_d = np.sqrt(sc.epsilon_0 * Ti_J / (self.n_stream * sc.e**2))
+        print("LAMBDA D: ", lambda_d * 100, " cm")
+
         self.n_floor  = self.n_floor_frac * self.n_stream
+
+        print(f"[resolution, dx] {self.dx * 100} cm")
+
+        if self.no_coil:
+            print("[WARNING] Coil turned off, free-flowing plasma regime.")
+
+        exit()
 
 if __name__ == "__main__":
 
@@ -151,8 +167,12 @@ if __name__ == "__main__":
         upper_bound=[cfg.L]*3,
         lower_boundary_conditions=["neumann"]*3,
         upper_boundary_conditions=["neumann"]*3,
-        lower_boundary_conditions_particles=["absorbing"]*3,
-        upper_boundary_conditions_particles=["absorbing"]*3,
+        lower_boundary_conditions_particles=["absorbing"] + ["reflecting"]*2,
+        upper_boundary_conditions_particles=["absorbing"] + ["reflecting"]*2,
+        # warpx_boundary_u_th = {
+        #     "stream_i": np.sqrt(sc.e * cfg.T_i_eV / sc.m_p) / sc.c,
+        #     "stream_bg": np.sqrt(sc.e * cfg.T_i_eV / sc.m_p) / sc.c
+        # },
         warpx_max_grid_size=32,
     )
 
@@ -175,22 +195,39 @@ if __name__ == "__main__":
         plasma_hyper_resistivity=cfg.eta_H,         # Ohm·m^3; overdamps grid-Nyquist whistlers at peak |B|~0.13T
         holmstrom_vacuum_region=True,            # suppress Hall/pressure terms in the cavity
         substeps=cfg.substeps,                           # dt_sub ≈ 3e-11 s; clears whistler CFL at peak |B| with ~3x margin
-        A_external=A_external,
+        A_external=None if cfg.no_coil else A_external,
         do_external_diva_cleaning=False,         # A is analytically div-free,
     )
 
     vi_rms = np.sqrt(cfg.T_i_eV * sc.eV / cfg.m_i)
     flux   = cfg.n_stream * cfg.v_drift  # ions / m^2 / s
 
+    ### TRIED TO ADD GAUSSIAN FLUX MOMENTUM DIST FOR E POT AT INJECTION, FAILED
+
+    if cfg.v_drift == 1e5:
+        # Inward one-way particle flux of a drifting Maxwellian (per m^2 per s),
+        # so the in-domain density approaches n_stream (verify the doc's convention for flux + drift)
+        from scipy.stats import norm
+        sigma = np.sqrt(cfg.T_i_eV * sc.eV / cfg.m_i)          # 1D thermal speed
+        u     = cfg.v_drift
+        old_flux = flux
+        flux  = cfg.n_stream * (sigma / np.sqrt(2*np.pi) * np.exp(-u**2 / (2*sigma**2))
+                                + u * norm.cdf(u / sigma))
+        print("[FLUX CALCULATION OF HIGH THERMAL flux / old flux] ", flux / old_flux)
+        print("USING THERMAL FLUX TO ACCOMODATE HIGHER SPREAD")
+
     stream_i_dist = picmi.UniformFluxDistribution(
         flux=flux,
         flux_normal_axis="x",
         surface_flux_position=cfg.L,
         flux_direction=-1,
-        gaussian_flux_momentum_distribution=False,
+        # no need is v_drift is sufficiently high compared to thermal spread, else
+        # need to accomodate piling of slow ions at injection plane for high thermal spread
+        gaussian_flux_momentum_distribution=True if cfg.v_drift == 1e5 else False,
         rms_velocity=[vi_rms, vi_rms, vi_rms],
         directed_velocity=[-cfg.v_drift, 0.0, 0.0],
     )
+
     stream_i = picmi.Species(
         particle_type="proton", name="stream_i",
         initial_distribution=stream_i_dist,
@@ -202,11 +239,25 @@ if __name__ == "__main__":
         warpx_save_particles_at_zhi = True
     )
 
+    if cfg.prefill:
+        bg_dist = picmi.UniformDistribution(
+            density=cfg.n_stream,
+            rms_velocity=[vi_rms, vi_rms, vi_rms],
+            directed_velocity=[-cfg.v_drift, 0.0, 0.0],
+            fill_in=True
+        )
+        stream_bg = picmi.Species(
+            particle_type="proton", name="stream_bg",
+            initial_distribution=bg_dist,
+        )
+    else:
+        stream_bg = None
+
     layout = picmi.PseudoRandomLayout(n_macroparticles_per_cell=4, grid=grid)
 
     # This ensures we always run for 20us regardless of the standoff
     # This compensates for slowly drift velocities as well
-    MAX_STEPS = int((TOTAL_TIME / cfg.dt))
+    MAX_STEPS = int((TOTAL_TIME * cfg.L / 1.5 / cfg.dt))
     print(f"[max steps] {MAX_STEPS}")
     PERIOD = MAX_STEPS // NUM_DIAGS
     print(f"[diag period] {PERIOD}")
@@ -214,7 +265,7 @@ if __name__ == "__main__":
     print(f"[t sim] {t_sim * 1e6:.3e} us")
 
     print("[time needed]")
-    transits = t_sim * cfg.v_drift / (2 * cfg.L)
+    transits = t_sim * cfg.v_drift / (cfg.L / 2)
     print(f"[transits] {transits}")
 
     field_diag = picmi.FieldDiagnostic(
@@ -224,7 +275,7 @@ if __name__ == "__main__":
         data_list=["E", "B",
                     'rho_stream_i', "rho", 
                     "J", 
-                    "J_displacement",
+                    "J_displacement", # J_electron
                     "T_stream_i", 
                     "part_per_cell", 
                     "divE", "divB"], # added divs for quality control/verification no funky stuff
@@ -273,6 +324,8 @@ if __name__ == "__main__":
         warpx_use_filter=True,
     )
     sim.add_species(stream_i, layout=layout)
+    if stream_bg:
+        sim.add_species(stream_bg, layout=layout)
     sim.add_diagnostic(field_diag)
     sim.add_diagnostic(part_diag)
     sim.add_diagnostic(scraping_diag)
@@ -320,12 +373,14 @@ if __name__ == "__main__":
     _flux_n   = [0]
     _flux_pc  = {}   # lazily cached
 
-    _fluxes_region, _counts_conv, _counts_div, _raw_counts = {}, {}, {}, {}
-    for label in ('throat', 'annulus', 'total'):
-        _fluxes_region[label] = [[], []]
-        _counts_conv[label] = []
-        _counts_div[label] = []
-        _raw_counts[label] = []
+    #### CONVERGIN DIVERGING
+    # _fluxes_region, _counts_conv, _counts_div, _raw_counts = {}, {}, {}, {}
+    # for label in ('throat', 'annulus', 'total'):
+    #     _fluxes_region[label] = [[], []]
+    #     _counts_conv[label] = []
+    #     _counts_div[label] = []
+    #     _raw_counts[label] = []
+    #### CONVERGIN DIVERGING
 
     def count_coil_flux():
 
@@ -359,45 +414,48 @@ if __name__ == "__main__":
             y  = np.array(pti['y'],  copy=False)
             z  = np.array(pti['z'],  copy=False)
             vx = np.array(pti['ux'], copy=False)
-            vy = np.array(pti['uy'], copy=False)
-            vz = np.array(pti['uz'], copy=False)
             wt = np.array(pti['w'],  copy=False)
 
-            # First capture throat vs disk
-            # within width of capture
-            in_x_slab = np.abs(x) < 0.5 * _slab_L
-            # radial distance 
             R    = np.sqrt(y**2 + z**2)
-            # velocity along R (> 0 denotes diverging, < 0 denotes converging)
-            vR = (y * vy + z * vz) / np.maximum(R, 1e-12)
-            in_throat = (in_x_slab) & (R < throat_r)
-            annulus_width = 3 * cfg.dx
-            in_annulus = (in_x_slab) & (R > annulus_r) & (R < (annulus_r + annulus_width))
 
-            # I want to capture directions of all of the particles incident upon the coil
-            # This will be a sort of "deflection/reflection rate"
-            # We get flux as well from this, may or may not be used
-            # ******************************************************************************
-            # NOTE: this will be roughly equivalent to throat for the ring 
-            # NOTE: This capture regions where the disk turns lie, which is relevant for validity testing (curious about this)
-            # NOTE: Can use throat/annulus parts to determine solely disk regions (subtraction)
-            # ******************************************************************************
-            in_circle = in_x_slab & (R < (annulus_r + annulus_width))
+            #### CONVERGIN DIVERGING
+            # vy = np.array(pti['uy'], copy=False)
+            # vz = np.array(pti['uz'], copy=False)
+            # # First capture throat vs disk
+            # # within width of capture
+            # in_x_slab = np.abs(x) < 0.5 * _slab_L
+            # # radial distance 
+            # # velocity along R (> 0 denotes diverging, < 0 denotes converging)
+            # vR = (y * vy + z * vz) / np.maximum(R, 1e-12)
+            # in_throat = (in_x_slab) & (R < throat_r)
+            # annulus_width = 3 * cfg.dx
+            # in_annulus = (in_x_slab) & (R > annulus_r) & (R < (annulus_r + annulus_width))
 
-            for mask, label in [(in_throat, 'throat'), (in_annulus, 'annulus'), (in_circle, 'total')]:
-                vRm, wm, vxm = vR[mask], wt[mask], vx[mask]
-                # flux calculation for throat/annulus, leaving and returning
-                leaving = vxm < 0
-                flux_region[label][0] += np.sum(wm[leaving] * -vxm[leaving]) / _slab_L
-                flux_region[label][1] += np.sum(wm[~leaving] * vxm[~leaving]) / _slab_L
+            # # I want to capture directions of all of the particles incident upon the coil
+            # # This will be a sort of "deflection/reflection rate"
+            # # We get flux as well from this, may or may not be used
+            # # ******************************************************************************
+            # # NOTE: this will be roughly equivalent to throat for the ring 
+            # # NOTE: This capture regions where the disk turns lie, which is relevant for validity testing (curious about this)
+            # # NOTE: Can use throat/annulus parts to determine solely disk regions (subtraction)
+            # # ******************************************************************************
+            # in_circle = in_x_slab & (R < (annulus_r + annulus_width))
 
-                # directional counts
-                conv = vRm < 0
-                cur_counts_conv[label] += np.sum(wm[conv])
-                cur_counts_div[label] += np.sum(wm[~conv])
+            # for mask, label in [(in_throat, 'throat'), (in_annulus, 'annulus'), (in_circle, 'total')]:
+            #     vRm, wm, vxm = vR[mask], wt[mask], vx[mask]
+            #     # flux calculation for throat/annulus, leaving and returning
+            #     leaving = vxm < 0
+            #     flux_region[label][0] += np.sum(wm[leaving] * -vxm[leaving]) / _slab_L
+            #     flux_region[label][1] += np.sum(wm[~leaving] * vxm[~leaving]) / _slab_L
 
-                # raw counts for statistics confidence
-                raw_counts[label] += np.sum(mask)
+            #     # directional counts
+            #     conv = vRm < 0
+            #     cur_counts_conv[label] += np.sum(wm[conv])
+            #     cur_counts_div[label] += np.sum(wm[~conv])
+
+            #     # raw counts for statistics confidence
+            #     raw_counts[label] += np.sum(mask)
+            #### CONVERGIN DIVERGING
 
             # The disk will have a smaller inner radius, and hence, particles are more likely to be incident 
             # upon the disk, then pass through it, so we provide a reference x slightly in front to capture 
@@ -422,12 +480,14 @@ if __name__ == "__main__":
         _flux_plus.append(rplus)
         _flux_n[0] += 1
 
-        for label in ('throat', 'annulus', 'total'):
-            _fluxes_region[label][0].append(flux_region[label][0])  # minus (leaving)
-            _fluxes_region[label][1].append(flux_region[label][1])  # plus (returning)
-            _counts_conv[label].append(cur_counts_conv[label])
-            _counts_div[label].append(cur_counts_div[label])
-            _raw_counts[label].append(raw_counts[label])
+        #### CONVERGIN DIVERGING
+        # for label in ('throat', 'annulus', 'total'):
+        #     _fluxes_region[label][0].append(flux_region[label][0])  # minus (leaving)
+        #     _fluxes_region[label][1].append(flux_region[label][1])  # plus (returning)
+        #     _counts_conv[label].append(cur_counts_conv[label])
+        #     _counts_div[label].append(cur_counts_div[label])
+        #     _raw_counts[label].append(raw_counts[label])
+        #### CONVERGIN DIVERGING
 
     installafterstep(count_coil_flux)
 
@@ -438,18 +498,20 @@ if __name__ == "__main__":
                 times=np.asarray(_flux_t, dtype=float),
                 flux_minus=np.asarray(_flux_minus, dtype=float),
                 flux_plus=np.asarray(_flux_plus, dtype=float),
-                flux_throat=np.asarray(_fluxes_region['throat'], dtype=float),
-                flux_annulus=np.asarray(_fluxes_region['annulus'], dtype=float),
-                flux_total=np.asarray(_fluxes_region['total'], dtype=float),
-                conv_throat=np.asarray(_counts_conv['throat'], dtype=float),
-                conv_annulus=np.asarray(_counts_conv['annulus'], dtype=float),
-                conv_total=np.asarray(_counts_conv['total'], dtype=float),
-                div_throat=np.asarray(_counts_div['throat'], dtype=float),
-                div_annulus=np.asarray(_counts_div['annulus'], dtype=float),
-                div_total=np.asarray(_counts_div['total'], dtype=float),
-                raw_counts_throat=np.asarray(_raw_counts['throat'], dtype=float),
-                raw_counts_annulus=np.asarray(_raw_counts['annulus'], dtype=float),
-                raw_counts_total=np.asarray(_raw_counts['total'], dtype=float),
+                #### CONVERGIN DIVERGING
+                # flux_throat=np.asarray(_fluxes_region['throat'], dtype=float),
+                # flux_annulus=np.asarray(_fluxes_region['annulus'], dtype=float),
+                # flux_total=np.asarray(_fluxes_region['total'], dtype=float),
+                # conv_throat=np.asarray(_counts_conv['throat'], dtype=float),
+                # conv_annulus=np.asarray(_counts_conv['annulus'], dtype=float),
+                # conv_total=np.asarray(_counts_conv['total'], dtype=float),
+                # div_throat=np.asarray(_counts_div['throat'], dtype=float),
+                # div_annulus=np.asarray(_counts_div['annulus'], dtype=float),
+                # div_total=np.asarray(_counts_div['total'], dtype=float),
+                # raw_counts_throat=np.asarray(_raw_counts['throat'], dtype=float),
+                # raw_counts_annulus=np.asarray(_raw_counts['annulus'], dtype=float),
+                # raw_counts_total=np.asarray(_raw_counts['total'], dtype=float),
+                #### CONVERGIN DIVERGING
                 )
         print(f"[custom diagnostics] saved custom flux and particle count diagnostics")
 
