@@ -19,72 +19,6 @@ MAX_STEPS = 100
 TOTAL_TIME = 20e-6
 NUM_DIAGS = 100
 
-def get_Ti_Te_for_kinetic(Pb, beta_tot, scale, n):
-    Ti_Te = Pb * beta_tot / ((scale + 1) * n * KB_J_EV)
-    return Ti_Te
-
-def get_vd_for_thermal(Pb, beta_tot, scale, n):
-    vd = np.sqrt(Pb * beta_tot / ((scale + 1) * sc.m_p * n))
-    return vd 
-
-def get_vd_from_pth(pth, scale, n):
-    vd = np.sqrt(scale * pth / (sc.m_p * n))
-    return vd 
-
-def get_Ti_Te_from_pk(pk, scale, n):
-    Ti_Te = scale * pk / (n * KB_J_EV)
-    return Ti_Te 
-
-def get_pk(n, vd):
-    return n * sc.m_p * vd**2 
-
-def get_pth(n, Ti_Te):
-    return n * KB_J_EV * Ti_Te
-
-def get_pb(B):
-    return B**2 / 2 / sc.mu_0
-
-print(["TESTING FUNCTIONS"])
-
-scale = 1.0
-B = 0.0283
-n = 1e18
-beta_tot = 1.0
-
-Pb = get_pb(B)
-
-print("[KINETIC]")
-
-Ti_Te = get_Ti_Te_for_kinetic(Pb, beta_tot, scale, n)
-pth = get_pth(n, Ti_Te)
-vd = get_vd_from_pth(pth, scale, n)
-pk = get_pk(n, vd)
-bk = pk / Pb
-bth = pth / Pb
-print(f"[vd] {vd:.3e} m/s")
-print(f"[Ti_Te] {Ti_Te:.3e} eV")
-print(f"[bk] {bk:.3f}")
-print(f"[bth] {bth:.3f}")
-print(f"[ratio bk / bth] {bk / bth:.3f}")
-print(f"[b_tot] {bk + bth:.3f}")
-
-print("[THERMAL]")
-
-vd = get_vd_for_thermal(Pb, beta_tot, scale, n)
-pk = get_pk(n, vd)
-Ti_Te = get_Ti_Te_from_pk(pk, scale, n)
-pth = get_pth(n, Ti_Te)
-bk = pk / Pb
-bth = pth / Pb
-print(f"[vd] {vd:.3e} m/s")
-print(f"[Ti_Te] {Ti_Te:.3e} eV")
-print(f"[bk] {bk:.3f}")
-print(f"[bth] {bth:.3f}")
-print(f"[ratio bk / bth] {bk / bth:.3f}")
-print(f"[b_tot] {bk + bth:.3f}")
-
-exit()
-
 @dataclass
 class SingleCoil3DConfig:
 
@@ -234,12 +168,8 @@ if __name__ == "__main__":
         upper_bound=[cfg.L]*3,
         lower_boundary_conditions=["neumann"]*3,
         upper_boundary_conditions=["neumann"]*3,
-        lower_boundary_conditions_particles=["absorbing"] + ["reflecting"]*2,
-        upper_boundary_conditions_particles=["absorbing"] + ["reflecting"]*2,
-        # warpx_boundary_u_th = {
-        #     "stream_i": np.sqrt(sc.e * cfg.T_i_eV / sc.m_p) / sc.c,
-        #     "stream_bg": np.sqrt(sc.e * cfg.T_i_eV / sc.m_p) / sc.c
-        # },
+        lower_boundary_conditions_particles=["absorbing"]*3,
+        upper_boundary_conditions_particles=["absorbing"]*3,
         warpx_max_grid_size=32,
     )
 
@@ -269,28 +199,12 @@ if __name__ == "__main__":
     vi_rms = np.sqrt(cfg.T_i_eV * sc.eV / cfg.m_i)
     flux   = cfg.n_stream * cfg.v_drift  # ions / m^2 / s
 
-    ### TRIED TO ADD GAUSSIAN FLUX MOMENTUM DIST FOR E POT AT INJECTION, FAILED
-
-    if cfg.v_drift == 1e5:
-        # Inward one-way particle flux of a drifting Maxwellian (per m^2 per s),
-        # so the in-domain density approaches n_stream (verify the doc's convention for flux + drift)
-        from scipy.stats import norm
-        sigma = np.sqrt(cfg.T_i_eV * sc.eV / cfg.m_i)          # 1D thermal speed
-        u     = cfg.v_drift
-        old_flux = flux
-        flux  = cfg.n_stream * (sigma / np.sqrt(2*np.pi) * np.exp(-u**2 / (2*sigma**2))
-                                + u * norm.cdf(u / sigma))
-        print("[FLUX CALCULATION OF HIGH THERMAL flux / old flux] ", flux / old_flux)
-        print("USING THERMAL FLUX TO ACCOMODATE HIGHER SPREAD")
-
     stream_i_dist = picmi.UniformFluxDistribution(
         flux=flux,
         flux_normal_axis="x",
         surface_flux_position=cfg.L,
         flux_direction=-1,
-        # no need is v_drift is sufficiently high compared to thermal spread, else
-        # need to accomodate piling of slow ions at injection plane for high thermal spread
-        gaussian_flux_momentum_distribution=True if cfg.v_drift == 1e5 else False,
+        gaussian_flux_momentum_distribution=False,
         rms_velocity=[vi_rms, vi_rms, vi_rms],
         directed_velocity=[-cfg.v_drift, 0.0, 0.0],
     )
