@@ -8,6 +8,8 @@ import warpx_polywell.bext.analytic as analytic
 from warpx_polywell.utils.config_coil3d import save_cfg_to_json
 from scipy.stats import norm
 
+import time
+
 C    = sc.c
 E_C  = sc.e
 M_P  = sc.m_p
@@ -46,6 +48,14 @@ def get_pth(n, Ti_Te):
 def get_pb(B):
     return B**2 / 2 / sc.mu_0
 
+def print_params(params):
+    print(f"[vd] {params["v_drift"]:.3e} m/s")
+    print(f"[Ti_Te] {params["Ti_Te"]:.3e} eV")
+    print(f"[bk] {params["beta_k"]:.3f}")
+    print(f"[bth] {params["beta_th"]:.3f}")
+    print(f"[ratio bk / bth] {params["beta_k"] / params["beta_th"]:.3f}")
+    print(f"[b_tot] {params["beta_k"] + params["beta_th"]:.3f}")
+
 def get_thermal_run_params(ratio, n, beta_tot, Pb):
     vd = get_vd_for_thermal(Pb, beta_tot, ratio, n)
     pk = get_pk(n, vd)
@@ -53,12 +63,6 @@ def get_thermal_run_params(ratio, n, beta_tot, Pb):
     pth = get_pth(n, Ti_Te)
     bk = pk / Pb
     bth = pth / Pb
-    print(f"[vd] {vd:.3e}")
-    print(f"[Ti_Te] {Ti_Te:.3e}")
-    print(f"[bk] {bk:.3f}")
-    print(f"[bth] {bth:.3f}")
-    print(f"[ratio bk / bth] {bk / bth:.3f}")
-    print(f"[b_tot] {bk + bth:.3f}")
 
     params = {
         "v_drift": vd,
@@ -79,12 +83,6 @@ def get_kinetic_run_params(ratio, n, beta_tot, Pb):
     pk = get_pk(n, vd)
     bk = pk / Pb
     bth = pth / Pb
-    print(f"[vd] {vd:.3e}")
-    print(f"[Ti_Te] {Ti_Te:.3e}")
-    print(f"[bk] {bk:.3f}")
-    print(f"[bth] {bth:.3f}")
-    print(f"[ratio bk / bth] {bk / bth:.3f}")
-    print(f"[b_tot] {bk + bth:.3f}")
 
     params = {
             "v_drift": vd,
@@ -170,10 +168,10 @@ def get_run_params(run_type: str, ratio, n, beta_tot, Pb):
 class SingleCoil3DConfig:
 
     # Stream params
-    n_stream:   float = 1e18     # m^-3
-    beta_tot:   float = 1.0      # total bk + bth beta value
-    ratio:      float = 10.0     # ratio of bk to bth or vice versa
-    regime:     str = "equal"  # one of "thermal" | "kinetic" | "equal"
+    n_stream:   float = 1e18    # m^-3
+    beta_tot:   float = 1.0     # total bk + bth beta value
+    ratio:      float = 10.0    # ratio of bk to bth or vice versa
+    regime:     str = "equal"   # one of "thermal" | "kinetic" | "equal"
 
     # v_drift:    float = 1.31e5      # m/s, magnitude (flow toward -x)
     # T_e_eV:     float = 1.84E+03 / 2      # electron fluid temperature
@@ -193,7 +191,7 @@ class SingleCoil3DConfig:
     eta_coil:   float = 1.0e3      # coil island resistivity (Ohm·m)
     eta_H:      float = 9.0e-6     # hyper-resistivity (Ohm·m^3)
     n_floor_frac: float = 0.05     # n_floor as fraction of n_stream
-    substeps:   int   = 2         # B-field substeps
+    substeps:   int   = 2         # B-field substeps, set to 100 when using coil (no_coil == False, below), else leave at 2 without a coil
     gamma:      float = 5/3         # electron pressure closure constant 
 
     # disk vs ring configuration
@@ -219,13 +217,33 @@ class SingleCoil3DConfig:
     T_e_eV:     float = field(init=False)   # electron temp
     T_i_eV:     float = field(init=False)   # ion temp
 
-    # if wanting to test with no coil
+    ####### TEST PARAMS
+    # if wanting to test with no coil, set to False when looking for coil/plasma interaction runs
     no_coil:    bool = True
 
     # whether to pre-fill with plasma population
     prefill: bool = False
 
     def __post_init__(self):
+
+        if not self.no_coil and self.substeps < 100:
+            raise Exception("Less than 100 substeps with COIL ON has not been tested, set `subteps = 100`.")
+
+        if self.no_coil:
+
+            print("[WARNING] Coil deactivated, ensure substeps = 2 for faster runs.")
+            answer = input("Continue (y/n): ")
+
+            while answer.lower() != "y" and answer.lower() != "n":
+                answer = input("Continue (y/n): ")
+
+            if answer.lower() == "n":
+                exit()
+
+        print("[run parameters]")
+        print(f"[regime] {self.regime}")
+        print(f"[density] {self.n_stream}")
+
         aext.POLYWELL_COILS = ['x',1,1]
         xs = np.linspace(-self.L, self.L, self.N)
         dx = xs[1] - xs[0]
@@ -250,7 +268,7 @@ class SingleCoil3DConfig:
             self.B_ref = np.max(Bx_ring[slice_x])
             print(f"[coil type] Using ring")
 
-        print(f"[B ref] {self.B_ref}")
+        print(f"[B ref] {self.B_ref:.3f} T")
 
         p_B = self.B_ref**2 / (2 * sc.mu_0)
 
@@ -261,16 +279,25 @@ class SingleCoil3DConfig:
         self.T_e_eV = Ti_Te / 2
         self.T_i_eV = Ti_Te / 2
 
+        print("[run parameters]")
+        print_params(run_params)
+        print(f"[Ti] {self.T_i_eV:.3f} eV")
+        print(f"[Te] {self.T_e_eV:.3f} eV")
+
         self.R_coil = self.dia / 2
         self.dx     = 2 * self.L / self.N
         self.eps    = self.dx                        # one cell, matches coil_2d convention
 
+        print(f"[resolution, dx] {self.dx * 100} cm")
+        print()
+
+        print("[plasma parameters]")
         # RMS speed
         v_ion = np.sqrt(2 * self.T_i_eV * sc.eV / sc.m_p)
-        print(f"[vion] {v_ion:.3e} m/s")
+        print(f"[Thermal Speed] {v_ion:.3e} m/s")
         # Cyclotron frequency
         w_ci = E_C * self.B_ref / sc.m_p
-        print(f"[w_ci] {w_ci:.3e} rad/s")
+        print(f"[Cyclotron frequency] {w_ci:.3e} rad/s")
         # Ion frequency
         w_pi = np.sqrt(self.n_stream * E_C**2 / (EPS0 * sc.m_p))
         print(f"[Plasma frequency] {w_pi:.3e} rad/s")
@@ -285,15 +312,19 @@ class SingleCoil3DConfig:
         r_ci_thermal = v_ion / w_ci
         print(f"[gyroradius-ram @ B-throat, ram] {r_i*100:.3f} cm")
         print(f"[gyroradius-th @ B-throat, th] {r_ci_thermal*100:.3f} cm")
+        print()
 
         w_ce = E_C * self.B_ref / sc.m_e
         r_e = self.v_drift / w_ce
-        print(f"[E:ECTRPM SCALES] {w_ce:.3e}, {r_e * 100:.3e} cm")
+        print(f"[electron scales, unresolved, not calculated in hybrid] frequency: {w_ce:.3e}, inertial length: {r_e * 100:.3e} cm")
+        print()
 
+        print("[time scales]")
         conservative_dt = 1.0 / (50.0 * w_ci)
-        print(f"[conservative dt (50*w_ci)] {conservative_dt:3e}")
-        print(f"[conservative b_dt (50*w_ci*{self.substeps})] {conservative_dt / self.substeps:.3e}")
+        print(f"[conservative dt (50*w_ci)] {conservative_dt:3e} s")
+        print(f"[conservative b_dt (50*w_ci*{self.substeps})] {conservative_dt / self.substeps:.3e} s")
         self.dt = conservative_dt
+        print()
 
         # Calculating reference beta values for this run
         self.m_i    = sc.m_p
@@ -302,19 +333,26 @@ class SingleCoil3DConfig:
         Ti_J = self.T_i_eV * sc.eV
         Te_J = self.T_e_eV * sc.eV
         self.P_th = self.n_stream * (Ti_J + Te_J)
+        print("[resulting beta parameters]")
         print(f"[beta_th @ B_ref (throat)]: {self.P_th / p_B:.3f}")
         print(f"[beta_k @ B_ref (throat)]: {self.P_ram / p_B:.3f}")
         print(f"[beta_tot @ B_ref (throat)]: {(self.P_th + self.P_ram) / p_B:.3f}")
+        print()
 
         lambda_d = np.sqrt(sc.epsilon_0 * Ti_J / (self.n_stream * sc.e**2))
-        print("LAMBDA D: ", lambda_d * 100, " cm")
+        print("[LAMBDA D] ", lambda_d * 100, " cm")
 
         self.n_floor  = self.n_floor_frac * self.n_stream
 
-        print(f"[resolution, dx] {self.dx * 100} cm")
-
         if self.no_coil:
             print("[WARNING] Coil turned off, free-flowing plasma regime.")
+            print()
+
+        answer = input("Continue with the above parameters: (y/n)")
+        while answer.lower() != "n" and answer.lower() != "y":
+            answer = input("Continue with the above parameters: (y/n)")
+        if answer == "n":
+            exit()
 
 if __name__ == "__main__":
 
@@ -400,8 +438,6 @@ if __name__ == "__main__":
                                 + u * norm.cdf(u / sigma))
         print("[FLUX CALCULATION OF HIGH THERMAL flux / old flux] ", flux / old_flux)
         print("USING THERMAL FLUX TO ACCOMODATE HIGHER SPREAD")
-
-    exit()
 
     stream_i_dist = picmi.UniformFluxDistribution(
         flux=flux,
