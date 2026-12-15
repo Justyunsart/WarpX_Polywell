@@ -4,7 +4,9 @@ from pywarpx import picmi, warpx
 from dataclasses import dataclass, field, asdict
 import matplotlib.pyplot as plt
 import warpx_polywell.bext.aext as aext
+import warpx_polywell.bext.analytic as analytic
 from warpx_polywell.utils.config_coil3d import save_cfg_to_json
+from scipy.stats import norm
 
 C    = sc.c
 E_C  = sc.e
@@ -13,19 +15,169 @@ M_E  = sc.m_e
 EV   = sc.eV
 MU0  = 4 * np.pi * 1e-7
 EPS0 = sc.epsilon_0
+KB_J_EV = 1.602e-19
 # NOTE: Benchmarking
 MAX_STEPS = 100
 TOTAL_TIME = 20e-6
 NUM_DIAGS = 100
+
+def get_Ti_Te_for_kinetic(Pb, beta_tot, scale, n):
+    Ti_Te = Pb * beta_tot / ((scale + 1) * n * KB_J_EV)
+    return Ti_Te
+
+def get_vd_for_thermal(Pb, beta_tot, scale, n):
+    vd = np.sqrt(Pb * beta_tot / ((scale + 1) * sc.m_p * n))
+    return vd 
+
+def get_vd_from_pth(pth, scale, n):
+    vd = np.sqrt(scale * pth / (sc.m_p * n))
+    return vd 
+
+def get_Ti_Te_from_pk(pk, scale, n):
+    Ti_Te = scale * pk / (n * KB_J_EV)
+    return Ti_Te 
+
+def get_pk(n, vd):
+    return n * sc.m_p * vd**2 
+
+def get_pth(n, Ti_Te):
+    return n * KB_J_EV * Ti_Te
+
+def get_pb(B):
+    return B**2 / 2 / sc.mu_0
+
+def get_thermal_run_params(ratio, n, beta_tot, Pb):
+    vd = get_vd_for_thermal(Pb, beta_tot, ratio, n)
+    pk = get_pk(n, vd)
+    Ti_Te = get_Ti_Te_from_pk(pk, ratio, n)
+    pth = get_pth(n, Ti_Te)
+    bk = pk / Pb
+    bth = pth / Pb
+    print(f"[vd] {vd:.3e}")
+    print(f"[Ti_Te] {Ti_Te:.3e}")
+    print(f"[bk] {bk:.3f}")
+    print(f"[bth] {bth:.3f}")
+    print(f"[ratio bk / bth] {bk / bth:.3f}")
+    print(f"[b_tot] {bk + bth:.3f}")
+
+    params = {
+        "v_drift": vd,
+        "Ti_Te": Ti_Te,
+        "pk": pk, 
+        "pth": pth,
+        "beta_k": bk,
+        "beta_th": bth,
+        "beta_tot": bk + bth
+    }
+
+    return params
+
+def get_kinetic_run_params(ratio, n, beta_tot, Pb):
+    Ti_Te = get_Ti_Te_for_kinetic(Pb, beta_tot, ratio, n)
+    pth = get_pth(n, Ti_Te)
+    vd = get_vd_from_pth(pth, ratio, n)
+    pk = get_pk(n, vd)
+    bk = pk / Pb
+    bth = pth / Pb
+    print(f"[vd] {vd:.3e}")
+    print(f"[Ti_Te] {Ti_Te:.3e}")
+    print(f"[bk] {bk:.3f}")
+    print(f"[bth] {bth:.3f}")
+    print(f"[ratio bk / bth] {bk / bth:.3f}")
+    print(f"[b_tot] {bk + bth:.3f}")
+
+    params = {
+            "v_drift": vd,
+            "Ti_Te": Ti_Te,
+            "pk": pk, 
+            "pth": pth,
+            "beta_k": bk,
+            "beta_th": bth,
+            "beta_tot": bk + bth
+    }
+
+    return params
+
+def get_run_params(run_type: str, ratio, n, beta_tot, Pb):
+    """
+    run_type:
+        "thermal" | "kinetic" | "equal"
+
+        Denotes where ratio weighting is applied. Thermal applies weight to thermal pressure such that it is the dominant pressure by said ratio, and so on. 
+
+    ratio:
+        How to weight the dominant pressure
+
+    n: 
+        Input plasma density
+
+    beta_tot:
+        Desired total beta, beta_k + beta_th
+
+    Pb:
+        Magnetic field pressure/energy
+    """
+    if run_type == "thermal":
+        run_params = get_thermal_run_params(ratio, n, beta_tot, Pb)
+    elif run_type == "kinetic":
+        run_params = get_kinetic_run_params(ratio, n, beta_tot, Pb)
+    elif run_type == "equal":
+        run_params = get_thermal_run_params(1.0, n, beta_tot, Pb)
+    else:
+        raise Exception('Unknown runtype provided. One of "thermal" | "kinetic" | "equal".')
+    return run_params
+
+# print(["TESTING FUNCTIONS"])
+
+# scale = 10.0
+# B = 0.0283
+# n = 1e18
+# beta_tot = 1.0
+
+# Pb = get_pb(B)
+
+# print("[KINETIC]")
+
+# Ti_Te = get_Ti_Te_for_kinetic(Pb, beta_tot, scale, n)
+# pth = get_pth(n, Ti_Te)
+# vd = get_vd_from_pth(pth, scale, n)
+# pk = get_pk(n, vd)
+# bk = pk / Pb
+# bth = pth / Pb
+# print(f"[vd] {vd:.3e}")
+# print(f"[Ti_Te] {Ti_Te:.3e}")
+# print(f"[bk] {bk:.3f}")
+# print(f"[bth] {bth:.3f}")
+# print(f"[ratio bk / bth] {bk / bth:.3f}")
+# print(f"[b_tot] {bk + bth:.3f}")
+
+# print("[THERMAL]")
+
+# vd = get_vd_for_thermal(Pb, beta_tot, scale, n)
+# pk = get_pk(n, vd)
+# Ti_Te = get_Ti_Te_from_pk(pk, scale, n)
+# pth = get_pth(n, Ti_Te)
+# bk = pk / Pb
+# bth = pth / Pb
+# print(f"[vd] {vd:.3e}")
+# print(f"[Ti_Te] {Ti_Te:.3e}")
+# print(f"[bk] {bk:.3f}")
+# print(f"[bth] {bth:.3f}")
+# print(f"[ratio bk / bth] {bk / bth:.3f}")
+# print(f"[b_tot] {bk + bth:.3f}")
 
 @dataclass
 class SingleCoil3DConfig:
 
     # Stream params
     n_stream:   float = 1e18     # m^-3
-    v_drift:    float = 1e5      # m/s, magnitude (flow toward -x)
-    T_e_eV:     float = 1000.0       # electron fluid temperature
-    T_i_eV:     float = 1000.0       # ion thermal spread on injection
+    beta_tot:   float = 1.0      # total bk + bth beta value
+    ratio:      float = 10.0     # ratio of bk to bth or vice versa
+    regime:     str = "equal"  # one of "thermal" | "kinetic" | "equal"
+
+    # v_drift:    float = 1.31e5      # m/s, magnitude (flow toward -x)
+    # T_e_eV:     float = 1.84E+03 / 2      # electron fluid temperature
+    # T_i_eV:     float = 1.84E+03 / 2       # ion thermal spread on injection
 
     # Coil params (coil sits at x=0, axis along x)
     I:          float = 2.25e4       # A, reference current when using disk
@@ -63,6 +215,9 @@ class SingleCoil3DConfig:
     d_i:        float = field(init=False)   # ion inertial length
     dt:         float = field(init=False)   # outer timestep
     n_floor:    float = field(init=False)   # absolute density floor
+    v_drift:    float = field(init=False)   # drift velocity of plasma
+    T_e_eV:     float = field(init=False)   # electron temp
+    T_i_eV:     float = field(init=False)   # ion temp
 
     # if wanting to test with no coil
     no_coil:    bool = True
@@ -97,7 +252,14 @@ class SingleCoil3DConfig:
 
         print(f"[B ref] {self.B_ref}")
 
-        MU0 = sc.mu_0
+        p_B = self.B_ref**2 / (2 * sc.mu_0)
+
+        run_params = get_run_params(self.regime, self.ratio, self.n_stream, self.beta_tot, p_B)
+
+        self.v_drift = run_params["v_drift"]
+        Ti_Te = run_params["Ti_Te"]
+        self.T_e_eV = Ti_Te / 2
+        self.T_i_eV = Ti_Te / 2
 
         self.R_coil = self.dia / 2
         self.dx     = 2 * self.L / self.N
@@ -140,7 +302,6 @@ class SingleCoil3DConfig:
         Ti_J = self.T_i_eV * sc.eV
         Te_J = self.T_e_eV * sc.eV
         self.P_th = self.n_stream * (Ti_J + Te_J)
-        p_B = self.B_ref**2 / (2 * MU0)
         print(f"[beta_th @ B_ref (throat)]: {self.P_th / p_B:.3f}")
         print(f"[beta_k @ B_ref (throat)]: {self.P_ram / p_B:.3f}")
         print(f"[beta_tot @ B_ref (throat)]: {(self.P_th + self.P_ram) / p_B:.3f}")
@@ -155,8 +316,6 @@ class SingleCoil3DConfig:
         if self.no_coil:
             print("[WARNING] Coil turned off, free-flowing plasma regime.")
 
-        exit()
-
 if __name__ == "__main__":
 
     cfg = SingleCoil3DConfig()
@@ -169,14 +328,8 @@ if __name__ == "__main__":
         upper_boundary_conditions=["neumann"]*3,
         lower_boundary_conditions_particles=["absorbing"] + ["reflecting"]*2,
         upper_boundary_conditions_particles=["absorbing"] + ["reflecting"]*2,
-        # warpx_boundary_u_th = {
-        #     "stream_i": np.sqrt(sc.e * cfg.T_i_eV / sc.m_p) / sc.c,
-        #     "stream_bg": np.sqrt(sc.e * cfg.T_i_eV / sc.m_p) / sc.c
-        # },
         warpx_max_grid_size=32,
     )
-
-    import warpx_polywell.bext.analytic as analytic
 
     analytic.POLYWELL_COILS = [('x', 1, 1)]
     if cfg.disk:
@@ -185,29 +338,61 @@ if __name__ == "__main__":
     else:
         A_external = analytic.build_aext_expressions(I=cfg.I, dia=cfg.dia, offset=0.0)
 
+    """
+    Electron energy equation
+
+    solve_electron_energy_equation: true/false
+        Simply a switch, electron temp now evolved with energy equation, but no source/sink
+
+    include_joule_heating: true/false
+        adds a Joule-heating source using η_eff = η + η_s. 
+        eta_bg would set the heating rate if we don't supply an eta_s
+
+    electron_ion_relaxation_rate: float or str (expression)
+        adds Q_ei = Σ 3 n_s k_B ν_ei (Te − Ti,s)
+        turns on: <species>.do_temperature_deposition for all charged species
+
+    plasma_resistivity_species: dict[str, float | str] | None= None
+        Per-species resistivity overlays added on top of plasma_resistivity in Ohm*m
+
+        may depend on 
+            rho_s (the species charge density), 
+            rho (total charge density which, by quasineutrality, equals the electron charge density), 
+            Te (electron temperature in Kelvin), 
+            J (plasma current density magnitude), 
+            J_s (the species current density magnitude), 
+            B (magnetic field magnitude) and t (time). 
+            
+        The effective resistivity applied to species s in Ohm’s law, 
+        the Joule heating source and the resistive drag is 
+        plasma_resistivity + plasma_resistivity_species[s]
+    """
+
     solver = picmi.HybridPICSolver(
         grid=grid,
         Te=cfg.T_e_eV,
         n0=cfg.n_stream,
         gamma=cfg.gamma,
-        n_floor=cfg.n_floor,                 # 5% of upstream — caps 1/n amplification in the deepening cavity
-        plasma_resistivity=cfg.eta_bg,               # uniform; coil islands emulated via callback
-        plasma_hyper_resistivity=cfg.eta_H,         # Ohm·m^3; overdamps grid-Nyquist whistlers at peak |B|~0.13T
-        holmstrom_vacuum_region=True,            # suppress Hall/pressure terms in the cavity
-        substeps=cfg.substeps,                           # dt_sub ≈ 3e-11 s; clears whistler CFL at peak |B| with ~3x margin
-        A_external=None if cfg.no_coil else A_external,
-        do_external_diva_cleaning=False,         # A is analytically div-free,
+        n_floor=cfg.n_floor,                            # caps 1/n amplification in the deepening cavity
+        plasma_resistivity=cfg.eta_bg,                  # Used for electron/ion relaxation rates: TODO, formulation based on inputs or spacially varying
+        plasma_hyper_resistivity=cfg.eta_H,             # Ohm·m^3; overdamps grid-Nyquist whistlers
+        holmstrom_vacuum_region=True,                   # suppress Hall/pressure terms in the cavity
+        substeps=cfg.substeps,                          # dt_sub ≈ 3e-11 s; clears whistler CFL at peak |B| with ~3x margin
+        A_external=None if cfg.no_coil else A_external, # Analytic expression of vector potential, A, for B
+        do_external_diva_cleaning=False,                # A is analytically div-free,
+        solve_electron_energy_equation=True,            # Allows for Te diagnostics and energy exchanges
     )
 
     vi_rms = np.sqrt(cfg.T_i_eV * sc.eV / cfg.m_i)
     flux   = cfg.n_stream * cfg.v_drift  # ions / m^2 / s
 
-    ### TRIED TO ADD GAUSSIAN FLUX MOMENTUM DIST FOR E POT AT INJECTION, FAILED
+    ### TRIED TO ADD GAUSSIAN FLUX MOMENTUM DIST FOR E POT AT INJECTION
+    ### IMPROVED DENSITY PRESERVATION, REFLECTING HELPS EQUALIZE REGIME COMPARISON
+    ### IN TERMS OF DENSITY ACTUALLY REACHING THE COIL
 
-    if cfg.v_drift == 1e5:
+    if cfg.regime == "thermal" or cfg.regime == "equal":
         # Inward one-way particle flux of a drifting Maxwellian (per m^2 per s),
         # so the in-domain density approaches n_stream (verify the doc's convention for flux + drift)
-        from scipy.stats import norm
         sigma = np.sqrt(cfg.T_i_eV * sc.eV / cfg.m_i)          # 1D thermal speed
         u     = cfg.v_drift
         old_flux = flux
@@ -215,6 +400,8 @@ if __name__ == "__main__":
                                 + u * norm.cdf(u / sigma))
         print("[FLUX CALCULATION OF HIGH THERMAL flux / old flux] ", flux / old_flux)
         print("USING THERMAL FLUX TO ACCOMODATE HIGHER SPREAD")
+
+    exit()
 
     stream_i_dist = picmi.UniformFluxDistribution(
         flux=flux,
@@ -255,6 +442,10 @@ if __name__ == "__main__":
 
     layout = picmi.PseudoRandomLayout(n_macroparticles_per_cell=4, grid=grid)
 
+    ### COLLISIONS
+    # ion_drag = picmi.HybridResistiveDragCollisions(name="ion_drag", species=stream_i)
+    # ion_ion_coulomb_collisions = picmi.CoulombCollisions(name="ion-ion", species=[stream_i, stream_i])
+
     # This ensures we always run for 20us regardless of the standoff
     # This compensates for slowly drift velocities as well
     MAX_STEPS = int((TOTAL_TIME * cfg.L / 1.5 / cfg.dt))
@@ -277,6 +468,7 @@ if __name__ == "__main__":
                     "J", 
                     "J_displacement", # J_electron
                     "T_stream_i", 
+                    "Te", "Pe",     # Te in KELVIN, Pe in PASCAL
                     "part_per_cell", 
                     "divE", "divB"], # added divs for quality control/verification no funky stuff
         warpx_format="openpmd",
@@ -319,9 +511,10 @@ if __name__ == "__main__":
         solver=solver,
         max_steps=MAX_STEPS,
         verbose=True,
-        particle_shape="linear",
-        warpx_grid_type="collocated",   # recommended for hybrid
-        warpx_use_filter=True,
+        particle_shape="linear",        # recommended for hybrid
+        warpx_grid_type="collocated",   # recommended for hybrid, DO NOT CHANGE
+        warpx_use_filter=True,          # smooths charge deposition, good for noise reduction
+        # warpx_collisions=[ion_drag, ion_ion_coulomb_collisions] # collision list to be added to sim
     )
     sim.add_species(stream_i, layout=layout)
     if stream_bg:
@@ -332,40 +525,6 @@ if __name__ == "__main__":
     sim.add_diagnostic(field_energy_reduced_diag)
     sim.add_diagnostic(particle_energy_reduced_diag)
 
-    # #from pywarpx.callbacks import installbeforeesolve
-    from pywarpx.callbacks import installafterdeposition, installbeforeEsolve
-
-    _coil_damp_mask = {}
-
-    def damp_current_at_coils():
-        try:
-            Direction = sim.extension.libwarpx_so.Direction
-            contrast = cfg.eta_coil / cfg.eta_bg
-            for idir in (0, 1, 2):
-                mf = sim.fields.get("current_fp", dir=Direction(idir), level=0)
-                factor = _coil_damp_mask.get(idir)
-                assert False, "This is running, and catching appropriately"
-                if factor is None:
-                    xs = mf.mesh("x")
-                    ys = mf.mesh("y")
-                    zs = mf.mesh("z")
-                    X = xs[:, None, None]
-                    Y = ys[None, :, None]
-                    Z = zs[None, None, :]
-                    d2 = X**2 + (np.sqrt(Y**2 + Z**2) - cfg.R_coil)**2
-                    g = np.exp(-d2 / cfg.dx**2)
-                    factor = 1.0 / (1.0 + contrast * g)
-                    _coil_damp_mask[idir] = factor
-                    print(f"[coil J] dir {idir}: factor.min = {factor.min():.3e} (cached)")
-                arr = mf[...]
-                fac = factor.reshape(arr.shape[:3] + (1,) * (arr.ndim - 3))
-                mf[...] = arr * fac
-        except Exception as e:
-            print(f"[damp_current_at_coils] ERROR: {e}")
-            raise
-
-    installafterdeposition(damp_current_at_coils)
-
     from pywarpx.callbacks import installafterstep
 
     _slab_L   = cfg.dx
@@ -373,24 +532,7 @@ if __name__ == "__main__":
     _flux_n   = [0]
     _flux_pc  = {}   # lazily cached
 
-    #### CONVERGIN DIVERGING
-    # _fluxes_region, _counts_conv, _counts_div, _raw_counts = {}, {}, {}, {}
-    # for label in ('throat', 'annulus', 'total'):
-    #     _fluxes_region[label] = [[], []]
-    #     _counts_conv[label] = []
-    #     _counts_div[label] = []
-    #     _raw_counts[label] = []
-    #### CONVERGIN DIVERGING
-
     def count_coil_flux():
-
-        # throat/annulus change depending on ring/disk
-        if cfg.disk:
-            throat_r = cfg.r1 
-            annulus_r = cfg.r2 
-        else:
-            throat_r = cfg.R_coil 
-            annulus_r = cfg.R_coil
 
         if not _flux_pc:
             _flux_pc["pc"] = sim.particles.get("stream_i")
@@ -401,14 +543,6 @@ if __name__ == "__main__":
         rs = np.linspace(cfg.R_coil / TOTAL_RS, cfg.R_coil, TOTAL_RS)
         rminus, rplus = [0]*TOTAL_RS, [0]*TOTAL_RS
 
-        flux_region, cur_counts_conv, cur_counts_div, raw_counts = {}, {}, {}, {}
-
-        for label in ('throat', 'annulus', 'total'):
-            flux_region[label] = [0, 0]
-            cur_counts_conv[label] = 0
-            cur_counts_div[label] = 0
-            raw_counts[label] = 0
-
         for pti in pc.iterator(level=0):
             x  = np.array(pti['x'],  copy=False)
             y  = np.array(pti['y'],  copy=False)
@@ -417,45 +551,6 @@ if __name__ == "__main__":
             wt = np.array(pti['w'],  copy=False)
 
             R    = np.sqrt(y**2 + z**2)
-
-            #### CONVERGIN DIVERGING
-            # vy = np.array(pti['uy'], copy=False)
-            # vz = np.array(pti['uz'], copy=False)
-            # # First capture throat vs disk
-            # # within width of capture
-            # in_x_slab = np.abs(x) < 0.5 * _slab_L
-            # # radial distance 
-            # # velocity along R (> 0 denotes diverging, < 0 denotes converging)
-            # vR = (y * vy + z * vz) / np.maximum(R, 1e-12)
-            # in_throat = (in_x_slab) & (R < throat_r)
-            # annulus_width = 3 * cfg.dx
-            # in_annulus = (in_x_slab) & (R > annulus_r) & (R < (annulus_r + annulus_width))
-
-            # # I want to capture directions of all of the particles incident upon the coil
-            # # This will be a sort of "deflection/reflection rate"
-            # # We get flux as well from this, may or may not be used
-            # # ******************************************************************************
-            # # NOTE: this will be roughly equivalent to throat for the ring 
-            # # NOTE: This capture regions where the disk turns lie, which is relevant for validity testing (curious about this)
-            # # NOTE: Can use throat/annulus parts to determine solely disk regions (subtraction)
-            # # ******************************************************************************
-            # in_circle = in_x_slab & (R < (annulus_r + annulus_width))
-
-            # for mask, label in [(in_throat, 'throat'), (in_annulus, 'annulus'), (in_circle, 'total')]:
-            #     vRm, wm, vxm = vR[mask], wt[mask], vx[mask]
-            #     # flux calculation for throat/annulus, leaving and returning
-            #     leaving = vxm < 0
-            #     flux_region[label][0] += np.sum(wm[leaving] * -vxm[leaving]) / _slab_L
-            #     flux_region[label][1] += np.sum(wm[~leaving] * vxm[~leaving]) / _slab_L
-
-            #     # directional counts
-            #     conv = vRm < 0
-            #     cur_counts_conv[label] += np.sum(wm[conv])
-            #     cur_counts_div[label] += np.sum(wm[~conv])
-
-            #     # raw counts for statistics confidence
-            #     raw_counts[label] += np.sum(mask)
-            #### CONVERGIN DIVERGING
 
             # The disk will have a smaller inner radius, and hence, particles are more likely to be incident 
             # upon the disk, then pass through it, so we provide a reference x slightly in front to capture 
@@ -480,15 +575,6 @@ if __name__ == "__main__":
         _flux_plus.append(rplus)
         _flux_n[0] += 1
 
-        #### CONVERGIN DIVERGING
-        # for label in ('throat', 'annulus', 'total'):
-        #     _fluxes_region[label][0].append(flux_region[label][0])  # minus (leaving)
-        #     _fluxes_region[label][1].append(flux_region[label][1])  # plus (returning)
-        #     _counts_conv[label].append(cur_counts_conv[label])
-        #     _counts_div[label].append(cur_counts_div[label])
-        #     _raw_counts[label].append(raw_counts[label])
-        #### CONVERGIN DIVERGING
-
     installafterstep(count_coil_flux)
 
     from pywarpx.callbacks import installafterdiagnostics
@@ -498,20 +584,6 @@ if __name__ == "__main__":
                 times=np.asarray(_flux_t, dtype=float),
                 flux_minus=np.asarray(_flux_minus, dtype=float),
                 flux_plus=np.asarray(_flux_plus, dtype=float),
-                #### CONVERGIN DIVERGING
-                # flux_throat=np.asarray(_fluxes_region['throat'], dtype=float),
-                # flux_annulus=np.asarray(_fluxes_region['annulus'], dtype=float),
-                # flux_total=np.asarray(_fluxes_region['total'], dtype=float),
-                # conv_throat=np.asarray(_counts_conv['throat'], dtype=float),
-                # conv_annulus=np.asarray(_counts_conv['annulus'], dtype=float),
-                # conv_total=np.asarray(_counts_conv['total'], dtype=float),
-                # div_throat=np.asarray(_counts_div['throat'], dtype=float),
-                # div_annulus=np.asarray(_counts_div['annulus'], dtype=float),
-                # div_total=np.asarray(_counts_div['total'], dtype=float),
-                # raw_counts_throat=np.asarray(_raw_counts['throat'], dtype=float),
-                # raw_counts_annulus=np.asarray(_raw_counts['annulus'], dtype=float),
-                # raw_counts_total=np.asarray(_raw_counts['total'], dtype=float),
-                #### CONVERGIN DIVERGING
                 )
         print(f"[custom diagnostics] saved custom flux and particle count diagnostics")
 
