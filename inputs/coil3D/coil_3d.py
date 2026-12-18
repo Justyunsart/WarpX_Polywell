@@ -201,8 +201,8 @@ class SingleCoil3DConfig:
     # Stream params
     n_stream:   float = 1e18    # m^-3
     beta_tot:   float = 1.0     # total bk + bth beta value
-    ratio:      float = 20.0    # ratio of bk to bth or vice versa
-    regime:     str = "thermal"   # one of "thermal" | "kinetic" | "equal"
+    ratio:      float = 2.0    # ratio of bk to bth or vice versa
+    regime:     str = "kinetic"   # one of "thermal" | "kinetic" | "equal"
 
     # v_drift:    float = 1.31e5      # m/s, magnitude (flow toward -x)
     # T_e_eV:     float = 1.84E+03 / 2      # electron fluid temperature
@@ -280,9 +280,9 @@ class SingleCoil3DConfig:
         if self.disk:
             print(f"[coil type] Using disk")
             if self.scale_down:
-                disk_Bx, _, _, scale = aext.get_B_disk_scaled_by_ring(X, Y, Z, self.I, self.r1, self.r2, self.n_turns, cfg.dia / 2, dx, dx, dx)
+                disk_Bx, _, _, scale = aext.get_B_disk_scaled_by_ring(X, Y, Z, self.I, self.r1, self.r2, self.n_turns, self.dia / 2, dx, dx, dx)
             else:
-                disk_Bx, _, _, scale = aext.get_B_disk(X, Y, Z, self.I, self.r1, self.r2, self.n_turns, cfg.dia / 2, dx, dx, dx)
+                disk_Bx, _, _, scale = aext.get_B_disk(X, Y, Z, self.I, self.r1, self.r2, self.n_turns, self.dia / 2, dx, dx, dx)
             ring_Bx, _, _ = aext.get_B_ring(X, Y, Z, self.I, 0.5, dx, dx, dx)
             self.I *= scale
             print(f"[Current used in each turn of disk] I_turn = {self.I:.3f} A")
@@ -441,7 +441,7 @@ if __name__ == "__main__":
         substeps=cfg.substeps,                          # dt_sub ≈ 3e-11 s; clears whistler CFL at peak |B| with ~3x margin
         A_external=None if cfg.no_coil else A_external, # Analytic expression of vector potential, A, for B
         do_external_diva_cleaning=False,                # A is analytically div-free,
-        solve_electron_energy_equation=True,            # Allows for Te diagnostics and energy exchanges
+        solve_electron_energy_equation=False,            # Allows for Te diagnostics and energy exchanges
     )
 
     vi_rms = np.sqrt(cfg.T_i_eV * sc.eV / cfg.m_i)
@@ -464,13 +464,21 @@ if __name__ == "__main__":
     print("[with one-way formulation / without] ", flux / old_flux)
     print("[one-way Maxwellian distribution applied]")
 
+    # Flux-weighted sampling only matters when thermal spread is comparable to drift.
+    # At large v_d/v_rms, WarpX's rejection sampler becomes very expensive, and the
+    # flux-weighted and plain drifting Gaussians differ by only ~v_rms^2/v_d.
+    drift_ratio = cfg.v_drift / vi_rms
+    use_flux_gaussian = drift_ratio < 2.0   # threshold is a judgment call; ~10% mean shift at 2
+    print(f"[v_d / v_rms] {drift_ratio:.2f} -> flux-weighted gaussian: {use_flux_gaussian}")
+
     stream_i_dist = picmi.UniformFluxDistribution(
         flux=flux,
         flux_normal_axis="x",
         surface_flux_position=cfg.L,
         flux_direction=-1,
         # Below does not influence high kinetic, as one-way approaches v_drift in the v_th ~ 0 limit
-        gaussian_flux_momentum_distribution=True,
+        # gaussian_flux_momentum_distribution=False if cfg.regime == "kinetic" else True,
+        gaussian_flux_momentum_distribution = use_flux_gaussian,
         rms_velocity=[vi_rms, vi_rms, vi_rms],
         directed_velocity=[-cfg.v_drift, 0.0, 0.0],
     )
@@ -480,10 +488,11 @@ if __name__ == "__main__":
         initial_distribution=stream_i_dist,
         warpx_save_particles_at_xlo = True,
         warpx_save_particles_at_xhi = True,
-        warpx_save_particles_at_ylo = True,
-        warpx_save_particles_at_yhi = True,
-        warpx_save_particles_at_zlo = True,
-        warpx_save_particles_at_zhi = True
+        # Turned off for reflecting y/z
+        # warpx_save_particles_at_ylo = True,
+        # warpx_save_particles_at_yhi = True,
+        # warpx_save_particles_at_zlo = True,
+        # warpx_save_particles_at_zhi = True
     )
 
     if cfg.prefill:
@@ -600,7 +609,7 @@ if __name__ == "__main__":
         TOTAL_RS = 5
 
         rs = np.linspace(cfg.R_coil / TOTAL_RS, cfg.R_coil, TOTAL_RS)
-        rminus, rplus = [0]*TOTAL_RS, [0]*TOTAL_RS
+        rminus, rplus = np.zeros(TOTAL_RS), np.zeros(TOTAL_RS)
 
         for pti in pc.iterator(level=0):
             x  = np.array(pti['x'],  copy=False)
@@ -631,7 +640,7 @@ if __name__ == "__main__":
 
         # MPI AWARE FLUX COUNTING
         if _comm is not None and _size > 1:
-            rminus = _comm.reduce(rminus, op=MPI.SUM, root=0)
+            rminus = _comm.reduce(rminus, op=MPI.SUM, root=0) # shape (TOTAL_RS,) on root
             rplus  = _comm.reduce(rplus,  op=MPI.SUM, root=0)
 
         if _rank == 0:
