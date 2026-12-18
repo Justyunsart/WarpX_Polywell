@@ -8,6 +8,8 @@ import warpx_polywell.bext.analytic as analytic
 from warpx_polywell.utils.config_coil3d import save_cfg_to_json
 from scipy.stats import norm
 
+from scipy.special import erf
+
 import time
 
 import sys
@@ -199,8 +201,8 @@ class SingleCoil3DConfig:
     # Stream params
     n_stream:   float = 1e18    # m^-3
     beta_tot:   float = 1.0     # total bk + bth beta value
-    ratio:      float = 10.0    # ratio of bk to bth or vice versa
-    regime:     str = "equal"   # one of "thermal" | "kinetic" | "equal"
+    ratio:      float = 20.0    # ratio of bk to bth or vice versa
+    regime:     str = "thermal"   # one of "thermal" | "kinetic" | "equal"
 
     # v_drift:    float = 1.31e5      # m/s, magnitude (flow toward -x)
     # T_e_eV:     float = 1.84E+03 / 2      # electron fluid temperature
@@ -445,28 +447,29 @@ if __name__ == "__main__":
     vi_rms = np.sqrt(cfg.T_i_eV * sc.eV / cfg.m_i)
     flux   = cfg.n_stream * cfg.v_drift  # ions / m^2 / s
 
-    ### TRIED TO ADD GAUSSIAN FLUX MOMENTUM DIST FOR E POT AT INJECTION
-    ### IMPROVED DENSITY PRESERVATION, REFLECTING HELPS EQUALIZE REGIME COMPARISON
-    ### IN TERMS OF DENSITY ACTUALLY REACHING THE COIL
+    ### One-way Maxwellian distribution crossing a plane
+    ### IMPROVED DENSITY PRESERVATION, REFLECTING Y/Z HELPS EQUALIZE REGIME COMPARISON
+    ### NOTE THERMAL STILL MORE SPARSE THAN KINETIC REGIMES, TRUE BETA LOWER THAN REFERENCE
+    ### KINETIC REGIMES ACHIEVE REFERENCE DENSITY
+    ### The above are from no-coil runs for base particle flow through the system
 
-    if cfg.regime == "thermal" or cfg.regime == "equal":
-        # Inward one-way particle flux of a drifting Maxwellian (per m^2 per s),
-        # so the in-domain density approaches n_stream (verify the doc's convention for flux + drift)
-        sigma = np.sqrt(cfg.T_i_eV * sc.eV / cfg.m_i)          # 1D thermal speed
-        u     = cfg.v_drift
-        old_flux = flux
-        flux  = cfg.n_stream * (sigma / np.sqrt(2*np.pi) * np.exp(-u**2 / (2*sigma**2))
-                                + u * norm.cdf(u / sigma))
-        print("[FLUX CALCULATION OF HIGH THERMAL flux / unweighted_flux] ", flux / old_flux)
-        print("[one-way Maxwellian distribution applied]")
+    # One-sided flux of a drifting Maxwellian through the injection plane
+    # n: reference (two-sided) density; v_d: inward drift speed [m/s]; vi_rms = sqrt(kT/m)
+    u = cfg.v_drift / (np.sqrt(2) * vi_rms)                        # drift / thermal ratio
+    one_way_flux_value = cfg.n_stream * (cfg.v_drift * (1 + erf(u)) / 2                # drift-carried part
+                    + vi_rms * np.exp(-u**2) / np.sqrt(2 * np.pi))  # thermal part
+    # Use with gaussian_flux_momentum_distribution=True, directed_velocity = v_d (inward)
+    old_flux = flux
+    flux = one_way_flux_value
+    print("[with one-way formulation / without] ", flux / old_flux)
+    print("[one-way Maxwellian distribution applied]")
 
     stream_i_dist = picmi.UniformFluxDistribution(
         flux=flux,
         flux_normal_axis="x",
         surface_flux_position=cfg.L,
         flux_direction=-1,
-        # no need is v_drift is sufficiently high compared to thermal spread, else
-        # need to accomodate piling of slow ions at injection plane for high thermal spread
+        # Below does not influence high kinetic, as one-way approaches v_drift in the v_th ~ 0 limit
         gaussian_flux_momentum_distribution=True,
         rms_velocity=[vi_rms, vi_rms, vi_rms],
         directed_velocity=[-cfg.v_drift, 0.0, 0.0],
