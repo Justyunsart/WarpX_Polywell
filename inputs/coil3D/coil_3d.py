@@ -10,6 +10,8 @@ from scipy.stats import norm
 
 import time
 
+import sys
+
 C    = sc.c
 E_C  = sc.e
 M_P  = sc.m_p
@@ -49,12 +51,12 @@ def get_pb(B):
     return B**2 / 2 / sc.mu_0
 
 def print_params(params):
-    print(f"[vd] {params["v_drift"]:.3e} m/s")
-    print(f"[Ti_Te] {params["Ti_Te"]:.3e} eV")
-    print(f"[bk] {params["beta_k"]:.3f}")
-    print(f"[bth] {params["beta_th"]:.3f}")
-    print(f"[ratio bk / bth] {params["beta_k"] / params["beta_th"]:.3f}")
-    print(f"[b_tot] {params["beta_k"] + params["beta_th"]:.3f}")
+    print(f"[vd] {params['v_drift']:.3e} m/s")
+    print(f"[Ti_Te] {params['Ti_Te']:.3e} eV")
+    print(f"[bk] {params['beta_k']:.3f}")
+    print(f"[bth] {params['beta_th']:.3f}")
+    print(f"[ratio bk / bth] {params['beta_k'] / params['beta_th']:.3f}")
+    print(f"[b_tot] {params['beta_k'] + params['beta_th']:.3f}")
 
 def get_thermal_run_params(ratio, n, beta_tot, Pb):
     vd = get_vd_for_thermal(Pb, beta_tot, ratio, n)
@@ -125,6 +127,8 @@ def get_run_params(run_type: str, ratio, n, beta_tot, Pb):
         raise Exception('Unknown runtype provided. One of "thermal" | "kinetic" | "equal".')
     return run_params
 
+
+
 # print(["TESTING FUNCTIONS"])
 
 # scale = 10.0
@@ -164,6 +168,31 @@ def get_run_params(run_type: str, ratio, n, beta_tot, Pb):
 # print(f"[ratio bk / bth] {bk / bth:.3f}")
 # print(f"[b_tot] {bk + bth:.3f}")
 
+### MPI SAFE IF WE DECIDE TO DO SO
+try:
+    from mpi4py import MPI
+    _comm = MPI.COMM_WORLD
+    _rank = _comm.Get_rank()
+    _size = _comm.Get_size()
+except ImportError:
+    _comm = None
+    _rank = 0
+    _size = 1
+
+def confirm_or_exit(prompt: str) -> None:
+    proceed = True
+    if _rank == 0 and sys.stdin.isatty():
+        answer = input(prompt).strip().lower()
+        while answer not in ("y", "n"):
+            answer = input(prompt).strip().lower()
+        proceed = (answer == "y")
+
+    if _comm is not None and _size > 1:
+        proceed = _comm.bcast(proceed, root=0)
+
+    if not proceed:
+        sys.exit(0)
+
 @dataclass
 class SingleCoil3DConfig:
 
@@ -191,7 +220,7 @@ class SingleCoil3DConfig:
     eta_coil:   float = 1.0e3      # coil island resistivity (Ohm·m)
     eta_H:      float = 9.0e-6     # hyper-resistivity (Ohm·m^3)
     n_floor_frac: float = 0.05     # n_floor as fraction of n_stream
-    substeps:   int   = 2         # B-field substeps, set to 100 when using coil (no_coil == False, below), else leave at 2 without a coil
+    substeps:   int   = 100         # B-field substeps, set to 100 when using coil (no_coil == False, below), else leave at 2 without a coil
     gamma:      float = 5/3         # electron pressure closure constant 
 
     # disk vs ring configuration
@@ -219,26 +248,21 @@ class SingleCoil3DConfig:
 
     ####### TEST PARAMS
     # if wanting to test with no coil, set to False when looking for coil/plasma interaction runs
-    no_coil:    bool = True
+    no_coil:    bool = False
 
     # whether to pre-fill with plasma population
     prefill: bool = False
 
     def __post_init__(self):
 
-        if not self.no_coil and self.substeps < 100:
-            raise Exception("Less than 100 substeps with COIL ON has not been tested, set `subteps = 100`.")
+        if __name__ == "__main__":
+            if not self.no_coil and self.substeps < 100:
+                raise Exception("Less than 100 substeps with COIL ON has not been tested, set `subteps = 100`.")
 
-        if self.no_coil:
-
-            print("[WARNING] Coil deactivated, ensure substeps = 2 for faster runs.")
-            answer = input("Continue (y/n): ")
-
-            while answer.lower() != "y" and answer.lower() != "n":
-                answer = input("Continue (y/n): ")
-
-            if answer.lower() == "n":
-                exit()
+            if self.no_coil:
+                if _rank == 0:
+                    print("[WARNING] Coil deactivated, ensure substeps = 2 for faster runs.")
+                confirm_or_exit("Continue (y/n): ")
 
         print("[run parameters]")
         print(f"[regime] {self.regime}")
@@ -254,9 +278,9 @@ class SingleCoil3DConfig:
         if self.disk:
             print(f"[coil type] Using disk")
             if self.scale_down:
-                disk_Bx, _, _, scale = aext.get_B_disk_scaled_by_ring(X, Y, Z, self.I, self.r1, self.r2, self.n_turns, 0.5, dx, dx, dx)
+                disk_Bx, _, _, scale = aext.get_B_disk_scaled_by_ring(X, Y, Z, self.I, self.r1, self.r2, self.n_turns, cfg.dia / 2, dx, dx, dx)
             else:
-                disk_Bx, _, _, scale = aext.get_B_disk(X, Y, Z, self.I, self.r1, self.r2, self.n_turns, 0.5, dx, dx, dx)
+                disk_Bx, _, _, scale = aext.get_B_disk(X, Y, Z, self.I, self.r1, self.r2, self.n_turns, cfg.dia / 2, dx, dx, dx)
             ring_Bx, _, _ = aext.get_B_ring(X, Y, Z, self.I, 0.5, dx, dx, dx)
             self.I *= scale
             print(f"[Current used in each turn of disk] I_turn = {self.I:.3f} A")
@@ -348,11 +372,8 @@ class SingleCoil3DConfig:
             print("[WARNING] Coil turned off, free-flowing plasma regime.")
             print()
 
-        answer = input("Continue with the above parameters: (y/n)")
-        while answer.lower() != "n" and answer.lower() != "y":
-            answer = input("Continue with the above parameters: (y/n)")
-        if answer == "n":
-            exit()
+        if __name__ == "__main__":
+            confirm_or_exit("Continue with the above parameters (y/n): ")
 
 if __name__ == "__main__":
 
@@ -436,8 +457,8 @@ if __name__ == "__main__":
         old_flux = flux
         flux  = cfg.n_stream * (sigma / np.sqrt(2*np.pi) * np.exp(-u**2 / (2*sigma**2))
                                 + u * norm.cdf(u / sigma))
-        print("[FLUX CALCULATION OF HIGH THERMAL flux / old flux] ", flux / old_flux)
-        print("USING THERMAL FLUX TO ACCOMODATE HIGHER SPREAD")
+        print("[FLUX CALCULATION OF HIGH THERMAL flux / unweighted_flux] ", flux / old_flux)
+        print("[one-way Maxwellian distribution applied]")
 
     stream_i_dist = picmi.UniformFluxDistribution(
         flux=flux,
@@ -446,7 +467,7 @@ if __name__ == "__main__":
         flux_direction=-1,
         # no need is v_drift is sufficiently high compared to thermal spread, else
         # need to accomodate piling of slow ions at injection plane for high thermal spread
-        gaussian_flux_momentum_distribution=True if cfg.v_drift == 1e5 else False,
+        gaussian_flux_momentum_distribution=True,
         rms_velocity=[vi_rms, vi_rms, vi_rms],
         directed_velocity=[-cfg.v_drift, 0.0, 0.0],
     )
@@ -486,7 +507,7 @@ if __name__ == "__main__":
     # This compensates for slowly drift velocities as well
     MAX_STEPS = int((TOTAL_TIME * cfg.L / 1.5 / cfg.dt))
     print(f"[max steps] {MAX_STEPS}")
-    PERIOD = MAX_STEPS // NUM_DIAGS
+    PERIOD = max(1, MAX_STEPS // NUM_DIAGS)
     print(f"[diag period] {PERIOD}")
     t_sim = MAX_STEPS * cfg.dt
     print(f"[t sim] {t_sim * 1e6:.3e} us")
@@ -565,7 +586,6 @@ if __name__ == "__main__":
 
     _slab_L   = cfg.dx
     _flux_t, _flux_minus, _flux_plus = [], [], []
-    _flux_n   = [0]
     _flux_pc  = {}   # lazily cached
 
     def count_coil_flux():
@@ -606,16 +626,33 @@ if __name__ == "__main__":
                     rminus[k] += float(np.sum(wm[neg]  * -vm[neg]))  / _slab_L
                     rplus[k]  += float(np.sum(wm[~neg] *  vm[~neg])) / _slab_L
 
-        _flux_t.append(_flux_n[0] * cfg.dt)
-        _flux_minus.append(rminus)
-        _flux_plus.append(rplus)
-        _flux_n[0] += 1
+        # MPI AWARE FLUX COUNTING
+        if _comm is not None and _size > 1:
+            rminus = _comm.reduce(rminus, op=MPI.SUM, root=0)
+            rplus  = _comm.reduce(rplus,  op=MPI.SUM, root=0)
+
+        if _rank == 0:
+            step = sim.extension.warpx.getistep(0)
+            _flux_t.append(step * cfg.dt)
+            _flux_minus.append(rminus)
+            _flux_plus.append(rplus)
 
     installafterstep(count_coil_flux)
+
+    def print_perc_complete():
+        if _rank != 0:
+            return
+        current_step = sim.extension.warpx.getistep(0)
+        if current_step % 10 == 0:
+            print(f"COMPLETE: {current_step / MAX_STEPS:.2%}")
+
+    installafterstep(print_perc_complete)
 
     from pywarpx.callbacks import installafterdiagnostics
 
     def save_cusp_losses():
+        if _rank != 0:
+            return
         np.savez("diags/cusp_flux.npz",
                 times=np.asarray(_flux_t, dtype=float),
                 flux_minus=np.asarray(_flux_minus, dtype=float),
@@ -630,5 +667,6 @@ if __name__ == "__main__":
     # marks it completed on clean exit, and removes it on failure.
     from warpx_polywell.db.runs import run_session
     with run_session(__file__, {}):
-        save_cfg_to_json(cfg, '.')
+        if _rank == 0:
+            save_cfg_to_json(cfg, '.')
         sim.step()
