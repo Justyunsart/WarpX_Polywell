@@ -1,4 +1,4 @@
-name: warpx-env
+name: test-env-hehe
 channels:
   - conda-forge
   - nodefaults
@@ -7,6 +7,8 @@ dependencies:
   - matplotlib
   - warpx=26.11
   - openpmd-viewer
+  - magpylib
+  - ffmpeg
   - pip
   - pip:
     - -e .
