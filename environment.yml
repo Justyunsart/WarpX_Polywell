@@ -1,4 +1,4 @@
-name: test-env-hehe
+name: warpx-env-26.11
 channels:
   - conda-forge
   - nodefaults
