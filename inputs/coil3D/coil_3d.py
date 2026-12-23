@@ -1,12 +1,37 @@
 """ 
+Requires WarpX 26.11 for Te and Pe diagnostics
+
 NOTE: Important, to be included in paper if these runs are used.
 
-Kinetic maintains its distirbution throughout a no-coil run, capturing a density ratio measured:injected of 1.0
+Kinetic maintains its distribution throughout a no-coil run, capturing a density ratio measured:injected of 1.0
 
 Thermal and Equal begin to be more ram-dominated than our reference parameters claim them to be, 
-with Thermal having a large weight towards higher ram-pressure. This is mostly due to the electric-potential near the injection plane.
+with Thermal having a large weight towards higher ram-pressure.
 
-These should be understood and examined either physically or as numerical constraints.
+Note that a plasma will quickly expand into open space, a hot one more so than a cold one.
+
+As a result, density gradients become large for the thermal regime. These end up producing a large
+potential where this gradient is high, right near the injection plane. Te scales this potential, which
+is why it goes to zero at Te = 0. 
+
+Only inward-moving ions are injected, which also makes hot beams sparser and faster, even at Te = 0.
+
+Raising Ti strengthens the one-way injection effect: ions arrive sparser and faster, so the beam 
+is less thermal than its reference.
+
+It may be best to label these as "cold", "warm" and "hot" beams.
+
+Hypothesis: "at the same reference pressure, does a hotter stream leak more or less than a cold one?"
+
+We inject three hydrogen beams with equal reference pressure (β = 1) but different partition between 
+directed and thermal energy. We characterise each as it arrives at the coil, and compare how the 
+cusp responds.
+
+In order to decrease impact of near-wire (no longer infinitely thin), a smoothing
+factor is used, dx/2 for the expressions. This allows for smaller substepping as well.
+
+This is a blurred wire rather than a solid one with a hard edge, wire_eps is a 
+"softening length".
 """
 
 import numpy as np
@@ -180,7 +205,8 @@ class SingleCoil3DConfig:
     n_stream:   float = 1e18    # m^-3
     beta_tot:   float = 1.0     # total bk + bth beta value
     ratio:      float = 10.0    # ratio of bk to bth or vice versa
-    regime:     str = "kinetic"   # one of "thermal" | "kinetic" | "equal"
+    regime:     str = "thermal"   # one of "thermal" | "kinetic" | "equal"
+    Ti_Te_ratio: float = 1      # Ratio Ti / Te
 
     # v_drift:    float = 1.31e5      # m/s, magnitude (flow toward -x)
     # T_e_eV:     float = 1.84E+03 / 2      # electron fluid temperature
@@ -189,9 +215,10 @@ class SingleCoil3DConfig:
     # Coil params (coil sits at x=0, axis along x)
     I:          float = 2.25e4       # A, reference current when using disk
     dia:        float = 1.0        # m
+    wire_eps:   float = 0.0234375   # wire thickness [m], = dx/2 at N = 64; keep fixed if N changes
 
     # Grid
-    # Increasing L softens coil B-field anomaly (eps = dx = L / N)
+    # Increasing L softens coil B-field anomaly
     L:          float = 1.5        # m (half-extent, all axes)
     N:          int   = 64        # cells per axis
 
@@ -212,12 +239,11 @@ class SingleCoil3DConfig:
     # Derived — not set by user
     R_coil:     float = field(init=False)   # coil radius (m)
     dx:         float = field(init=False)   # cell width (m)
-    eps:        float = field(init=False)   # wire regularization width (~dx)
     m_i:        float = field(init=False)
     rho:        float = field(init=False)   # upstream mass density
     P_ram:      float = field(init=False)   # ram pressure
     P_th:       float = field(init=False)   # thermal pressure
-    B_ref:      float = field(init=False)   # |B| at r_CF
+    B_ref:      float = field(init=False)   # |B| at coil throat x = 0
     d_i:        float = field(init=False)   # ion inertial length
     dt:         float = field(init=False)   # outer timestep
     dt_field:   float = field(init=False)   # field timestep
@@ -229,9 +255,10 @@ class SingleCoil3DConfig:
 
     ####### TEST PARAMS
     # if wanting to test with no coil, set to False when looking for coil/plasma interaction runs
-    no_coil:    bool = False
+    no_coil:    bool = True
 
     # whether to pre-fill with plasma population
+    # EXPERIMENTAL, not complete (not tracked in scraping or flux counting)
     prefill: bool = False
 
     def __post_init__(self):
@@ -256,10 +283,10 @@ class SingleCoil3DConfig:
         if self.disk:
             print(f"[coil type] Using disk")
             if self.scale_down:
-                disk_Bx, disk_By, disk_Bz, scale = aext.get_B_disk_scaled_by_ring(X, Y, Z, self.I, self.r1, self.r2, self.n_turns, self.dia / 2, dx, dx, dx)
+                disk_Bx, disk_By, disk_Bz, scale = aext.get_B_disk_scaled_by_ring(X, Y, Z, self.I, self.r1, self.r2, self.n_turns, self.dia / 2, dx, dx, dx, wire_eps=self.wire_eps)
             else:
-                disk_Bx, disk_By, disk_Bz, scale = aext.get_B_disk(X, Y, Z, self.I, self.r1, self.r2, self.n_turns, self.dia / 2, dx, dx, dx)
-            ring_Bx, _, _ = aext.get_B_ring(X, Y, Z, self.I, self.dia / 2, dx, dx, dx)
+                disk_Bx, disk_By, disk_Bz, scale = aext.get_B_disk(X, Y, Z, self.I, self.r1, self.r2, self.n_turns, self.dia / 2, dx, dx, dx, wire_eps=self.wire_eps)
+            ring_Bx, _, _ = aext.get_B_ring(X, Y, Z, self.I, self.dia / 2, dx, dx, dx, wire_eps=self.wire_eps)
             self.I *= scale
             print(f"[Current used in each turn of disk] I_turn = {self.I:.3f} A")
             print(f"Disk vs Ring @ center:\nRing @ center: {np.max(ring_Bx[slice_x])}\nDisk @ center: {np.max(disk_Bx[slice_x])}")
@@ -267,7 +294,7 @@ class SingleCoil3DConfig:
             self.max_B = np.max(np.sqrt(disk_Bx**2 + disk_By**2 + disk_Bz**2))
 
         else:
-            Bx_ring, By_ring, Bz_ring = aext.get_B_ring(X, Y, Z, self.I, self.dia / 2, dx, dx, dx)
+            Bx_ring, By_ring, Bz_ring = aext.get_B_ring(X, Y, Z, self.I, self.dia / 2, dx, dx, dx, wire_eps=self.wire_eps)
             self.B_ref = np.max(Bx_ring[slice_x])
             print(f"[coil type] Using ring")
             self.max_B = np.max(np.sqrt(Bx_ring**2 + By_ring**2 + Bz_ring**2))
@@ -281,8 +308,9 @@ class SingleCoil3DConfig:
 
         self.v_drift = run_params["v_drift"]
         Ti_Te = run_params["Ti_Te"]
-        self.T_e_eV = Ti_Te / 2
-        self.T_i_eV = Ti_Te / 2
+        # Ti_Te_ratio = Ti / Te, and Ti + Te = Ti_Te (total thermal pressure unchanged)
+        self.T_i_eV = Ti_Te * self.Ti_Te_ratio / (1 + self.Ti_Te_ratio)
+        self.T_e_eV = Ti_Te / (1 + self.Ti_Te_ratio)
 
         print("[run parameters]")
         print_params(run_params)
@@ -291,7 +319,6 @@ class SingleCoil3DConfig:
 
         self.R_coil = self.dia / 2
         self.dx     = 2 * self.L / self.N
-        self.eps    = self.dx                        # one cell, matches coil_2d convention
 
         print(f"[resolution, dx] {self.dx * 100} cm")
         print()
@@ -378,10 +405,10 @@ if __name__ == "__main__":
 
     analytic.POLYWELL_COILS = [('x', 1, 1)]
     if cfg.disk:
-        A_external = analytic.build_n_turn_aext_expression(I=cfg.I, a=cfg.r1, b=cfg.r2, n=cfg.n_turns, offset=0.0)
+        A_external = analytic.build_n_turn_aext_expression(I=cfg.I, a=cfg.r1, b=cfg.r2, n=cfg.n_turns, offset=0.0, wire_eps=cfg.wire_eps)
 
     else:
-        A_external = analytic.build_aext_expressions(I=cfg.I, dia=cfg.dia, offset=0.0)
+        A_external = analytic.build_aext_expressions(I=cfg.I, dia=cfg.dia, offset=0.0, wire_eps=cfg.wire_eps)
 
     """
     Electron energy equation
@@ -493,7 +520,6 @@ if __name__ == "__main__":
     # ion_ion_coulomb_collisions = picmi.CoulombCollisions(name="ion-ion", species=[stream_i, stream_i])
 
     # This ensures we always run for 20us regardless of the standoff
-    # This compensates for slowly drift velocities as well
     MAX_STEPS = int((TOTAL_TIME * cfg.L / 1.5 / cfg.dt))
     print(f"[max steps] {MAX_STEPS}")
     PERIOD = max(1, MAX_STEPS // NUM_DIAGS)
@@ -682,7 +708,7 @@ if __name__ == "__main__":
 
     # Group output under OUTPUT_DIR/coil_3d/run_* and register the run. run_session
     # chdir's into the run dir (so diagnostics + the cusp-flux callback land inside),
-    # marks it completed on clean exit, and removes it on failure.
+    # marks it completed on clean exit
     from warpx_polywell.db.runs import run_session
     with run_session(__file__, {}):
         if _rank == 0:
