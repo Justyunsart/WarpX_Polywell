@@ -161,7 +161,7 @@ def B_polywell(X, Y, Z, I, dia, offset):
 #   AMReX:  K = comp_ellint_1(k) where k = sqrt(m)
 # ================================================================
 
-def _coil_var_defs(tag, axis, pos, a, eps=1e-30):
+def _coil_var_defs(tag, axis, pos, a, eps=1e-30, wire_eps=0.0):
     """
     Build local-variable assignment strings for a single coil.
 
@@ -202,7 +202,8 @@ def _coil_var_defs(tag, axis, pos, a, eps=1e-30):
         f"ct_{tag}={ct_rhs}",
         f"st_{tag}={st_rhs}",
         f"a2_{tag}=(r_{tag}-{a:.15e})**2+z_{tag}**2",          # alpha²
-        f"b2_{tag}=(r_{tag}+{a:.15e})**2+z_{tag}**2",          # beta²
+        # beta², line 205: wire_eps² keeps k below 1, so A stays finite at the wire
+        f"b2_{tag}=(r_{tag}+{a:.15e})**2+z_{tag}**2+{wire_eps**2:.15e}",          # beta²
         f"k_{tag}=sqrt(min(4.0*{a:.15e}*r_{tag}/b2_{tag}, 0.9999999))",  # modulus k
         f"K_{tag}=comp_ellint_1(k_{tag})",
         f"E_{tag}=comp_ellint_2(k_{tag})",
@@ -303,7 +304,7 @@ def _coil_aext_term(tag, axis, component):
     }
     return mapping[axis][component]
 
-def build_aext_expressions(I, dia, offset, eps=1e-30):
+def build_aext_expressions(I, dia, offset, eps=1e-30, wire_eps=0.0):
     """
     Returns a dict of 6 coil entries for WarpX's A_external nested dict.
     Each coil has its own self-contained Ax, Ay, Az parser expressions
@@ -320,7 +321,7 @@ def build_aext_expressions(I, dia, offset, eps=1e-30):
         coil_I = I_sign * I
 
         B_only_prefixes = ('ct_', 'st_', 'Bax_', 'Br_')
-        var_defs = [v for v in _coil_var_defs(tag, axis, pos, a, eps)
+        var_defs = [v for v in _coil_var_defs(tag, axis, pos, a, eps, wire_eps=wire_eps)
                     if not any(v.startswith(p) for p in B_only_prefixes)]
         # A_phi = (mu0 I)/(pi k) * sqrt(a/rho) * [(1 - k^2/2) K(k) - E(k)]
         # (I folded in by the caller). The geometric prefactor sqrt(a/rho) is
@@ -355,7 +356,7 @@ def build_aext_expressions(I, dia, offset, eps=1e-30):
 
     return coils
 
-def build_n_turn_aext_expression(I, offset, a, b, n):
+def build_n_turn_aext_expression(I, offset, a, b, n, wire_eps=0.0):
     """
     Build expressions of all 6*n coils, where coils are named via coil_ij
         i denotes which of the original six coils
@@ -367,7 +368,7 @@ def build_n_turn_aext_expression(I, offset, a, b, n):
 
     # construct coils of increasing radii from inner most to outer most
     for r, turn_tag in zip(rs, turns_tag):
-        coils_at_current_turn = build_aext_expressions(I, r*2, offset)
+        coils_at_current_turn = build_aext_expressions(I, r*2, offset, wire_eps=wire_eps)
 
         # append these to the total set of coils (discs)
         # warpx accepts multiple a_ext as long as they have their own name and

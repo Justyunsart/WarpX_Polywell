@@ -14,22 +14,22 @@ POLYWELL_COILS = [
     ('z', +1, +1),   # s6: +z axis, current +I
 ]
 
-EPS_SAFE = 1e-30
+EPS_SAFE = 1e-15
 
-def _Aphi_vec(rho, zeta, R, I):
+def _Aphi_vec(rho, zeta, R, I, wire_eps=0.0):
     """
     Vectorized Aphi for a single circular filament of radius R, current I.
     rho, zeta : arrays of cylindrical coords (radial, axial from coil center)
     Returns Aphi array, shape matching rho.
     """
     rho_safe = np.where(rho < EPS_SAFE, EPS_SAFE, rho)
-    k2 = np.clip(4 * R * rho_safe / ((R + rho_safe)**2 + zeta**2), 0, 1 - EPS_SAFE)
+    k2 = np.clip(4 * R * rho_safe / ((R + rho_safe)**2 + zeta**2 + wire_eps**2), 0, 1 - EPS_SAFE)
     K = ellipk(k2)
     E = ellipe(k2)
     # analytic.py
     # (I * MU0 / pi)*sqrt(R / (r + 1e-30))*((1.0 - 0.5 * k2) * K - E) / sqrt(k2**2 + 1e-30)
     # (I * MU0 *)
-    pref = MU0 * I / (np.pi * np.sqrt(k2 + 1e-30))
+    pref = MU0 * I / (np.pi * np.sqrt(k2 + EPS_SAFE))
     Aphi = pref * np.sqrt(R / rho_safe) * ((1 - 0.5 * k2) * K - E)
     # MU0 * I * sqrt(R / r) * ((1.0 - 0.5 * k2) * K - E) / (pi * sqrt(k2**2 + 1e-30))
 
@@ -37,14 +37,14 @@ def _Aphi_vec(rho, zeta, R, I):
     # zero exactly on axis (rho=0 has no phi direction)
     return np.where(rho < EPS_SAFE, 0.0, Aphi)
 
-def _n_turn_Aphi_vec(rho, zeta, I, a, b, n):
+def _n_turn_Aphi_vec(rho, zeta, I, a, b, n, wire_eps=0.0):
     Rs = np.linspace(a, b, n)
     # implies shape = same as rho
-    Aphi = np.sum([_Aphi_vec(rho, zeta, R, I) for R in Rs], axis=0)
+    Aphi = np.sum([_Aphi_vec(rho, zeta, R, I, wire_eps) for R in Rs], axis=0)
     assert Aphi.shape == rho.shape, f"[_n_turn_Aphi_vec] Mismatch in shape {Aphi.shape} != {rho.shape}"
     return Aphi
 
-def _n_turn_Aphi_vec_linear_dropoff_current(rho, zeta, I, a, b, n):
+def _n_turn_Aphi_vec_linear_dropoff_current(rho, zeta, I, a, b, n,  wire_eps=0.0):
     """
     Identical to _n_turn_Aphi_vec except it drops current off linearily as radius increases
 
@@ -54,11 +54,11 @@ def _n_turn_Aphi_vec_linear_dropoff_current(rho, zeta, I, a, b, n):
     Rs = np.linspace(a, b, n)
     # implies shape = same as rho
     Aphi = np.zeros_like(rho)
-    Aphi = np.sum([_Aphi_vec(rho, zeta, R, I / (k+1)) for k, R in enumerate(Rs)], axis=0)
+    Aphi = np.sum([_Aphi_vec(rho, zeta, R, I / (k+1), wire_eps) for k, R in enumerate(Rs)], axis=0)
     assert Aphi.shape == rho.shape, f"[_n_turn_Aphi_vec] Mismatch in shape {Aphi.shape} != {rho.shape}"
     return Aphi
 
-def _n_turn_Aphi_vec_exponential_dropoff_current(rho, zeta, I, a, b, n):
+def _n_turn_Aphi_vec_exponential_dropoff_current(rho, zeta, I, a, b, n,  wire_eps=0.0):
     """
     Implements a dropoff via the function:
 
@@ -82,11 +82,11 @@ def _n_turn_Aphi_vec_exponential_dropoff_current(rho, zeta, I, a, b, n):
 
     Rs = np.linspace(a, b, n)
     Aphi = np.zeros_like(rho)
-    Aphi = np.sum([_Aphi_vec(rho, zeta, R, I * exponential_current(k, n)) for k, R in enumerate(Rs)], axis=0)
+    Aphi = np.sum([_Aphi_vec(rho, zeta, R, I * exponential_current(k, n),  wire_eps) for k, R in enumerate(Rs)], axis=0)
     return Aphi
     
 
-def _A_single_n_turn_coil(X, Y, Z, axis, pos, I, a, b, n, fn_Aphi_vec=_n_turn_Aphi_vec):
+def _A_single_n_turn_coil(X, Y, Z, axis, pos, I, a, b, n, fn_Aphi_vec=_n_turn_Aphi_vec,  wire_eps=0.0):
     """
     Cartesian A contribution from one filament coil.
     axis: 'x', 'y', or 'z' — coil symmetry axis
@@ -108,7 +108,7 @@ def _A_single_n_turn_coil(X, Y, Z, axis, pos, I, a, b, n, fn_Aphi_vec=_n_turn_Ap
         rho   = np.sqrt(X**2 + Y**2)
         # retrieve axial part
         zeta  = Z - pos
-        Aphi  = fn_Aphi_vec(rho, zeta, I, a, b, n)
+        Aphi  = fn_Aphi_vec(rho, zeta, I, a, b, n,  wire_eps)
         # phi_hat = (-sin(phi), cos(phi), 0) = (-y/rho, x/rho, 0)
         rho_s = np.where(rho < EPS_SAFE, EPS_SAFE, rho)
         return -Aphi * Y / rho_s, Aphi * X / rho_s, np.zeros_like(X)
@@ -117,7 +117,7 @@ def _A_single_n_turn_coil(X, Y, Z, axis, pos, I, a, b, n, fn_Aphi_vec=_n_turn_Ap
     elif axis == 'x':
         rho   = np.sqrt(Y**2 + Z**2)
         zeta  = X - pos
-        Aphi  = fn_Aphi_vec(rho, zeta, I, a, b, n)
+        Aphi  = fn_Aphi_vec(rho, zeta, I, a, b, n,  wire_eps)
         rho_s = np.where(rho < EPS_SAFE, EPS_SAFE, rho)
         # coil axis is x: phi rotates in y-z plane
         # phi_hat in local (y,z) plane = (-z/rho, y/rho) mapped to global
@@ -127,12 +127,12 @@ def _A_single_n_turn_coil(X, Y, Z, axis, pos, I, a, b, n, fn_Aphi_vec=_n_turn_Ap
     elif axis == 'y':
         rho   = np.sqrt(Z**2 + X**2)
         zeta  = Y - pos
-        Aphi  = fn_Aphi_vec(rho, zeta, I, a, b, n)
+        Aphi  = fn_Aphi_vec(rho, zeta, I, a, b, n,  wire_eps)
         rho_s = np.where(rho < EPS_SAFE, EPS_SAFE, rho)
         # coil axis is y: phi rotates in z-x plane
         return Aphi * Z / rho_s, np.zeros_like(X), -Aphi * X / rho_s
     
-def _A_single_n_turn_coil_with_linear_dropoff_current(X, Y, Z, axis, pos, I, a, b, n):
+def _A_single_n_turn_coil_with_linear_dropoff_current(X, Y, Z, axis, pos, I, a, b, n,  wire_eps=0.0):
     """
     Cartesian A contribution from one filament coil.
     axis: 'x', 'y', or 'z' — coil symmetry axis
@@ -148,39 +148,9 @@ def _A_single_n_turn_coil_with_linear_dropoff_current(X, Y, Z, axis, pos, I, a, 
     rho_s denotes a safe rho using EPS_SAFE = 1e-12
     """
 
-    return _A_single_n_turn_coil(X, Y, Z, axis, pos, I, a, b, n, _n_turn_Aphi_vec_linear_dropoff_current)
+    return _A_single_n_turn_coil(X, Y, Z, axis, pos, I, a, b, n, _n_turn_Aphi_vec_linear_dropoff_current,  wire_eps)
 
-    # # [x / p, y / p, 0.0] -> [-y / p, x / p, 0.0]
-    # if axis == 'z':
-    #     # radial part
-    #     rho   = np.sqrt(X**2 + Y**2)
-    #     # retrieve axial part
-    #     zeta  = Z - pos
-    #     Aphi  = _n_turn_Aphi_vec_linear_dropoff_current(rho, zeta, I, a, b, n)
-    #     # phi_hat = (-sin(phi), cos(phi), 0) = (-y/rho, x/rho, 0)
-    #     rho_s = np.where(rho < EPS_SAFE, EPS_SAFE, rho)
-    #     return -Aphi * Y / rho_s, Aphi * X / rho_s, np.zeros_like(X)
-
-    # # [0.0, y / p, z / p] -> [0.0, -z / p, y / p]
-    # elif axis == 'x':
-    #     rho   = np.sqrt(Y**2 + Z**2)
-    #     zeta  = X - pos
-    #     Aphi  = _n_turn_Aphi_vec_linear_dropoff_current(rho, zeta, I, a, b, n)
-    #     rho_s = np.where(rho < EPS_SAFE, EPS_SAFE, rho)
-    #     # coil axis is x: phi rotates in y-z plane
-    #     # phi_hat in local (y,z) plane = (-z/rho, y/rho) mapped to global
-    #     return np.zeros_like(X), -Aphi * Z / rho_s, Aphi * Y / rho_s
-
-    # # [z / p, 0, 0, x / p] -> [-x / p, 0.0, z / p]
-    # elif axis == 'y':
-    #     rho   = np.sqrt(Z**2 + X**2)
-    #     zeta  = Y - pos
-    #     Aphi  = _n_turn_Aphi_vec_linear_dropoff_current(rho, zeta, I, a, b, n)
-    #     rho_s = np.where(rho < EPS_SAFE, EPS_SAFE, rho)
-    #     # coil axis is y: phi rotates in z-x plane
-    #     return Aphi * Z / rho_s, np.zeros_like(X), -Aphi * X / rho_s
-
-def compute_A_polywell(X, Y, Z, I, offset, a, b, n):
+def compute_A_polywell(X, Y, Z, I, offset, a, b, n,  wire_eps=0.0):
     """
     Total vector potential A from all 6 polywell coils.
     X, Y, Z : coordinate arrays (any shape, must broadcast together)
@@ -195,7 +165,7 @@ def compute_A_polywell(X, Y, Z, I, offset, a, b, n):
     Ay = np.zeros_like(Y, dtype=float)
     Az = np.zeros_like(Z, dtype=float)
     for axis, pos_sign, I_sign in POLYWELL_COILS:
-        ax, ay, az = _A_single_n_turn_coil(X, Y, Z, axis, pos_sign * offset, I_sign * I, a, b, n)
+        ax, ay, az = _A_single_n_turn_coil(X, Y, Z, axis, pos_sign * offset, I_sign * I, a, b, n,  wire_eps=wire_eps)
         Ax += ax
         Ay += ay
         Az += az
@@ -223,7 +193,7 @@ def curlA(Ax, Ay, Az, dx, dy, dz):
 
     return B_curlA
 
-def get_B_disk(X, Y, Z, I, r1, r2, n_turns, ring_r, dx, dy, dz):
+def get_B_disk(X, Y, Z, I, r1, r2, n_turns, ring_r, dx, dy, dz,  wire_eps=0.0):
     """
     Produces the relevant B field for a disk. 
 
@@ -240,7 +210,7 @@ def get_B_disk(X, Y, Z, I, r1, r2, n_turns, ring_r, dx, dy, dz):
         - scale: the scale used to decrease current within each turns
     """
     N = X.shape[0]
-    Axd, Ayd, Azd = _A_single_n_turn_coil(X, Y, Z, 'x', 0.0, I, r1, r2, n_turns)
+    Axd, Ayd, Azd = _A_single_n_turn_coil(X, Y, Z, 'x', 0.0, I, r1, r2, n_turns,  wire_eps=wire_eps)
     Bd = curlA(Axd, Ayd, Azd, dx, dy, dz)
     Bxd, Byd, Bzd = Bd['x'], Bd['y'], Bd['z']
     scale = 1
@@ -250,7 +220,7 @@ def get_B_disk(X, Y, Z, I, r1, r2, n_turns, ring_r, dx, dy, dz):
 
     return disk_Bx, disk_By, disk_Bz, scale
 
-def get_B_disk_scaled_by_ring(X, Y, Z, I, r1, r2, n_turns, ring_r, dx, dy, dz):
+def get_B_disk_scaled_by_ring(X, Y, Z, I, r1, r2, n_turns, ring_r, dx, dy, dz,  wire_eps=0.0):
     """
     Returns:
         tuple[
@@ -267,11 +237,11 @@ def get_B_disk_scaled_by_ring(X, Y, Z, I, r1, r2, n_turns, ring_r, dx, dy, dz):
     """
     # Get initial B-disk without any scaling done, simply I in each loop
     N = X.shape[0]
-    Axd, Ayd, Azd = _A_single_n_turn_coil(X, Y, Z, 'x', 0.0, I, r1, r2, n_turns)
+    Axd, Ayd, Azd = _A_single_n_turn_coil(X, Y, Z, 'x', 0.0, I, r1, r2, n_turns, wire_eps=wire_eps)
     Bd = curlA(Axd, Ayd, Azd, dx, dy, dz)
     Bxd, Byd, Bzd = Bd['x'], Bd['y'], Bd['z']
     # Get reference ring strength to determine scaling factor
-    ring_Bx, _, _ = get_B_ring(X, Y, Z, I, ring_r, dx, dy, dz)
+    ring_Bx, _, _ = get_B_ring(X, Y, Z, I, ring_r, dx, dy, dz,  wire_eps=wire_eps)
 
     # Pull maximum @ throat for each
     Bxd_center = np.max(Bxd[:, N//2, N//2]) #Bxd[N//2, N//2, N//2]
@@ -279,14 +249,14 @@ def get_B_disk_scaled_by_ring(X, Y, Z, I, r1, r2, n_turns, ring_r, dx, dy, dz):
 
     scale = Bxr_center / Bxd_center
 
-    Axd, Ayd, Azd = _A_single_n_turn_coil(X, Y, Z, 'x', 0.0, I * scale, r1, r2, n_turns)
+    Axd, Ayd, Azd = _A_single_n_turn_coil(X, Y, Z, 'x', 0.0, I * scale, r1, r2, n_turns,  wire_eps)
     Bd = curlA(Axd, Ayd, Azd, dx, dy, dz)
     disk_Bx, disk_By, disk_Bz = Bd['x'], Bd['y'], Bd['z']
 
     return disk_Bx, disk_By, disk_Bz, scale
 
-def get_B_ring(X, Y, Z, I, r, dx, dy, dz):
-    Axr, Ayr, Azr = _A_single_n_turn_coil(X, Y, Z, 'x', 0.0, I, r, r, 1)
+def get_B_ring(X, Y, Z, I, r, dx, dy, dz,  wire_eps=0.0):
+    Axr, Ayr, Azr = _A_single_n_turn_coil(X, Y, Z, 'x', 0.0, I, r, r, 1,  wire_eps=wire_eps)
     Br = curlA(Axr, Ayr, Azr, dx, dy, dz)
     ring_Bx, ring_By, ring_Bz = Br['x'], Br['y'], Br['z']
     return ring_Bx, ring_By, ring_Bz

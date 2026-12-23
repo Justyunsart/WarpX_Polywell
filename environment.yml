@@ -9,6 +9,7 @@ dependencies:
   - openpmd-viewer
   - magpylib
   - ffmpeg
+  - pytest
   - pip
   - pip:
     - -e .
