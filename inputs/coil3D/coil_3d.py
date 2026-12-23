@@ -1,16 +1,23 @@
+""" 
+NOTE: Important, to be included in paper if these runs are used.
+
+Kinetic maintains its distirbution throughout a no-coil run, capturing a density ratio measured:injected of 1.0
+
+Thermal and Equal begin to be more ram-dominated than our reference parameters claim them to be, 
+with Thermal having a large weight towards higher ram-pressure. This is mostly due to the electric-potential near the injection plane.
+
+These should be understood and examined either physically or as numerical constraints.
+"""
+
 import numpy as np
 import scipy.constants as sc
 from pywarpx import picmi, warpx
-from dataclasses import dataclass, field, asdict
-import matplotlib.pyplot as plt
+from dataclasses import dataclass, field
 import warpx_polywell.bext.aext as aext
 import warpx_polywell.bext.analytic as analytic
 from warpx_polywell.utils.config_coil3d import save_cfg_to_json
-from scipy.stats import norm
 
 from scipy.special import erf
-
-import time
 
 import sys
 
@@ -21,14 +28,13 @@ M_E  = sc.m_e
 EV   = sc.eV
 MU0  = 4 * np.pi * 1e-7
 EPS0 = sc.epsilon_0
-KB_J_EV = 1.602e-19
 # NOTE: Benchmarking
 MAX_STEPS = 100
 TOTAL_TIME = 20e-6
 NUM_DIAGS = 100
 
 def get_Ti_Te_for_kinetic(Pb, beta_tot, scale, n):
-    Ti_Te = Pb * beta_tot / ((scale + 1) * n * KB_J_EV)
+    Ti_Te = Pb * beta_tot / ((scale + 1) * n * sc.eV)
     return Ti_Te
 
 def get_vd_for_thermal(Pb, beta_tot, scale, n):
@@ -40,14 +46,14 @@ def get_vd_from_pth(pth, scale, n):
     return vd 
 
 def get_Ti_Te_from_pk(pk, scale, n):
-    Ti_Te = scale * pk / (n * KB_J_EV)
+    Ti_Te = scale * pk / (n * sc.eV)
     return Ti_Te 
 
 def get_pk(n, vd):
     return n * sc.m_p * vd**2 
 
 def get_pth(n, Ti_Te):
-    return n * KB_J_EV * Ti_Te
+    return n * sc.eV * Ti_Te
 
 def get_pb(B):
     return B**2 / 2 / sc.mu_0
@@ -129,47 +135,6 @@ def get_run_params(run_type: str, ratio, n, beta_tot, Pb):
         raise Exception('Unknown runtype provided. One of "thermal" | "kinetic" | "equal".')
     return run_params
 
-
-
-# print(["TESTING FUNCTIONS"])
-
-# scale = 10.0
-# B = 0.0283
-# n = 1e18
-# beta_tot = 1.0
-
-# Pb = get_pb(B)
-
-# print("[KINETIC]")
-
-# Ti_Te = get_Ti_Te_for_kinetic(Pb, beta_tot, scale, n)
-# pth = get_pth(n, Ti_Te)
-# vd = get_vd_from_pth(pth, scale, n)
-# pk = get_pk(n, vd)
-# bk = pk / Pb
-# bth = pth / Pb
-# print(f"[vd] {vd:.3e}")
-# print(f"[Ti_Te] {Ti_Te:.3e}")
-# print(f"[bk] {bk:.3f}")
-# print(f"[bth] {bth:.3f}")
-# print(f"[ratio bk / bth] {bk / bth:.3f}")
-# print(f"[b_tot] {bk + bth:.3f}")
-
-# print("[THERMAL]")
-
-# vd = get_vd_for_thermal(Pb, beta_tot, scale, n)
-# pk = get_pk(n, vd)
-# Ti_Te = get_Ti_Te_from_pk(pk, scale, n)
-# pth = get_pth(n, Ti_Te)
-# bk = pk / Pb
-# bth = pth / Pb
-# print(f"[vd] {vd:.3e}")
-# print(f"[Ti_Te] {Ti_Te:.3e}")
-# print(f"[bk] {bk:.3f}")
-# print(f"[bth] {bth:.3f}")
-# print(f"[ratio bk / bth] {bk / bth:.3f}")
-# print(f"[b_tot] {bk + bth:.3f}")
-
 ### MPI SAFE IF WE DECIDE TO DO SO
 try:
     from mpi4py import MPI
@@ -195,13 +160,26 @@ def confirm_or_exit(prompt: str) -> None:
     if not proceed:
         sys.exit(0)
 
+def whistler_dt(n_floor, dx, B_max, safety=0.9, q=sc.e):
+    """Largest field substep [s] that resolves the fastest grid whistler at the worst corner
+    (peak |B|, density floor), following the WarpX hybrid authors' CFL with k = 1/dx:
+        omega_w = B / (mu0 n q dx^2)  ->  dt_field = safety / omega_w."""
+    return safety * sc.mu_0 * n_floor * q * dx**2 / B_max
+
+
+def substeps(dt, dt_field):
+    """Number of field substeps per outer step: enough that dt / substeps <= dt_field,
+    rounded up to EVEN (WarpX RK4 splits the substeps over two half-steps)."""
+    s = int(np.ceil(dt / dt_field))
+    return s + (s % 2)
+
 @dataclass
 class SingleCoil3DConfig:
 
     # Stream params
     n_stream:   float = 1e18    # m^-3
     beta_tot:   float = 1.0     # total bk + bth beta value
-    ratio:      float = 2.0    # ratio of bk to bth or vice versa
+    ratio:      float = 10.0    # ratio of bk to bth or vice versa
     regime:     str = "kinetic"   # one of "thermal" | "kinetic" | "equal"
 
     # v_drift:    float = 1.31e5      # m/s, magnitude (flow toward -x)
@@ -219,10 +197,9 @@ class SingleCoil3DConfig:
 
     # Numerical stability (mirrors coil_2d.py)
     eta_bg:     float = 1.0e-7     # background resistivity (Ohm·m)
-    eta_coil:   float = 1.0e3      # coil island resistivity (Ohm·m)
     eta_H:      float = 9.0e-6     # hyper-resistivity (Ohm·m^3)
     n_floor_frac: float = 0.05     # n_floor as fraction of n_stream
-    substeps:   int   = 100         # B-field substeps, set to 100 when using coil (no_coil == False, below), else leave at 2 without a coil
+    substeps:   int   = field(init=False)         # B-field substeps, calculated instead of constant, can save time depending on parameters
     gamma:      float = 5/3         # electron pressure closure constant 
 
     # disk vs ring configuration
@@ -243,10 +220,12 @@ class SingleCoil3DConfig:
     B_ref:      float = field(init=False)   # |B| at r_CF
     d_i:        float = field(init=False)   # ion inertial length
     dt:         float = field(init=False)   # outer timestep
+    dt_field:   float = field(init=False)   # field timestep
     n_floor:    float = field(init=False)   # absolute density floor
     v_drift:    float = field(init=False)   # drift velocity of plasma
     T_e_eV:     float = field(init=False)   # electron temp
     T_i_eV:     float = field(init=False)   # ion temp
+    max_B:      float = field(init=False)   # maximum B value on curl of vector potential (what warpx may see, approximated by our functions)
 
     ####### TEST PARAMS
     # if wanting to test with no coil, set to False when looking for coil/plasma interaction runs
@@ -258,12 +237,9 @@ class SingleCoil3DConfig:
     def __post_init__(self):
 
         if __name__ == "__main__":
-            if not self.no_coil and self.substeps < 100:
-                raise Exception("Less than 100 substeps with COIL ON has not been tested, set `subteps = 100`.")
-
             if self.no_coil:
                 if _rank == 0:
-                    print("[WARNING] Coil deactivated, ensure substeps = 2 for faster runs.")
+                    print("[WARNING] Coil deactivated.")
                 confirm_or_exit("Continue (y/n): ")
 
         print("[run parameters]")
@@ -271,7 +247,7 @@ class SingleCoil3DConfig:
         print(f"[density] {self.n_stream}")
 
         aext.POLYWELL_COILS = ['x',1,1]
-        xs = np.linspace(-self.L, self.L, self.N)
+        xs = np.linspace(-self.L, self.L, self.N + 1)
         dx = xs[1] - xs[0]
         X, Y, Z = np.meshgrid(xs, xs, xs, indexing='ij')
         slice_x = np.s_[:, self.N//2, self.N//2]
@@ -280,25 +256,28 @@ class SingleCoil3DConfig:
         if self.disk:
             print(f"[coil type] Using disk")
             if self.scale_down:
-                disk_Bx, _, _, scale = aext.get_B_disk_scaled_by_ring(X, Y, Z, self.I, self.r1, self.r2, self.n_turns, self.dia / 2, dx, dx, dx)
+                disk_Bx, disk_By, disk_Bz, scale = aext.get_B_disk_scaled_by_ring(X, Y, Z, self.I, self.r1, self.r2, self.n_turns, self.dia / 2, dx, dx, dx)
             else:
-                disk_Bx, _, _, scale = aext.get_B_disk(X, Y, Z, self.I, self.r1, self.r2, self.n_turns, self.dia / 2, dx, dx, dx)
-            ring_Bx, _, _ = aext.get_B_ring(X, Y, Z, self.I, 0.5, dx, dx, dx)
+                disk_Bx, disk_By, disk_Bz, scale = aext.get_B_disk(X, Y, Z, self.I, self.r1, self.r2, self.n_turns, self.dia / 2, dx, dx, dx)
+            ring_Bx, _, _ = aext.get_B_ring(X, Y, Z, self.I, self.dia / 2, dx, dx, dx)
             self.I *= scale
             print(f"[Current used in each turn of disk] I_turn = {self.I:.3f} A")
             print(f"Disk vs Ring @ center:\nRing @ center: {np.max(ring_Bx[slice_x])}\nDisk @ center: {np.max(disk_Bx[slice_x])}")
             self.B_ref = np.max(disk_Bx[slice_x])
+            self.max_B = np.max(np.sqrt(disk_Bx**2 + disk_By**2 + disk_Bz**2))
 
         else:
-            Bx_ring, _, _ = aext.get_B_ring(X, Y, Z, self.I, 0.5, dx, dx, dx)
+            Bx_ring, By_ring, Bz_ring = aext.get_B_ring(X, Y, Z, self.I, self.dia / 2, dx, dx, dx)
             self.B_ref = np.max(Bx_ring[slice_x])
             print(f"[coil type] Using ring")
+            self.max_B = np.max(np.sqrt(Bx_ring**2 + By_ring**2 + Bz_ring**2))
 
         print(f"[B ref] {self.B_ref:.3f} T")
 
         p_B = self.B_ref**2 / (2 * sc.mu_0)
 
         run_params = get_run_params(self.regime, self.ratio, self.n_stream, self.beta_tot, p_B)
+        self.n_floor  = self.n_floor_frac * self.n_stream
 
         self.v_drift = run_params["v_drift"]
         Ti_Te = run_params["Ti_Te"]
@@ -347,9 +326,16 @@ class SingleCoil3DConfig:
 
         print("[time scales]")
         conservative_dt = 1.0 / (50.0 * w_ci)
-        print(f"[conservative dt (50*w_ci)] {conservative_dt:3e} s")
-        print(f"[conservative b_dt (50*w_ci*{self.substeps})] {conservative_dt / self.substeps:.3e} s")
+        dt_field = whistler_dt(self.n_floor, self.dx, self.max_B)
+        self.substeps = substeps(conservative_dt, dt_field)
+        # No coil -> B stays ~0, so there are no whistlers to resolve
+        if self.no_coil:
+            self.substeps = 2
         self.dt = conservative_dt
+        self.dt_field = dt_field
+        print(f"[conservative dt (50*w_ci)] {conservative_dt:3e} s")
+        print(f"[conservative b_dt (50*w_ci*{self.substeps})] {dt_field:.3e} s")
+        print(f"[substeps] {self.substeps}")
         print()
 
         # Calculating reference beta values for this run
@@ -367,8 +353,6 @@ class SingleCoil3DConfig:
 
         lambda_d = np.sqrt(sc.epsilon_0 * Ti_J / (self.n_stream * sc.e**2))
         print("[LAMBDA D] ", lambda_d * 100, " cm")
-
-        self.n_floor  = self.n_floor_frac * self.n_stream
 
         if self.no_coil:
             print("[WARNING] Coil turned off, free-flowing plasma regime.")
@@ -435,12 +419,13 @@ if __name__ == "__main__":
         n0=cfg.n_stream,
         gamma=cfg.gamma,
         n_floor=cfg.n_floor,                            # caps 1/n amplification in the deepening cavity
-        plasma_resistivity=cfg.eta_bg,                  # Used for electron/ion relaxation rates: TODO, formulation based on inputs or spacially varying
+        plasma_resistivity=cfg.eta_bg,                  # TODO, formulation based on inputs or spacially varying
         plasma_hyper_resistivity=cfg.eta_H,             # Ohm·m^3; overdamps grid-Nyquist whistlers
         holmstrom_vacuum_region=True,                   # suppress Hall/pressure terms in the cavity
-        substeps=cfg.substeps,                          # dt_sub ≈ 3e-11 s; clears whistler CFL at peak |B| with ~3x margin
+        substeps=cfg.substeps,                          # clears whistler CFL at peak |B| with small margin (uses anomolous maxB near wire)
         A_external=None if cfg.no_coil else A_external, # Analytic expression of vector potential, A, for B
         do_external_diva_cleaning=False,                # A is analytically div-free,
+        # Leaving off until we decide to do source/sinks, we still have Te and Pe diags for free with this version of warpx
         solve_electron_energy_equation=False,            # Allows for Te diagnostics and energy exchanges
     )
 
@@ -464,13 +449,6 @@ if __name__ == "__main__":
     print("[with one-way formulation / without] ", flux / old_flux)
     print("[one-way Maxwellian distribution applied]")
 
-    # Flux-weighted sampling only matters when thermal spread is comparable to drift.
-    # At large v_d/v_rms, WarpX's rejection sampler becomes very expensive, and the
-    # flux-weighted and plain drifting Gaussians differ by only ~v_rms^2/v_d.
-    drift_ratio = cfg.v_drift / vi_rms
-    use_flux_gaussian = drift_ratio < 2.0   # threshold is a judgment call; ~10% mean shift at 2
-    print(f"[v_d / v_rms] {drift_ratio:.2f} -> flux-weighted gaussian: {use_flux_gaussian}")
-
     stream_i_dist = picmi.UniformFluxDistribution(
         flux=flux,
         flux_normal_axis="x",
@@ -478,9 +456,9 @@ if __name__ == "__main__":
         flux_direction=-1,
         # Below does not influence high kinetic, as one-way approaches v_drift in the v_th ~ 0 limit
         # gaussian_flux_momentum_distribution=False if cfg.regime == "kinetic" else True,
-        gaussian_flux_momentum_distribution = use_flux_gaussian,
+        gaussian_flux_momentum_distribution = True,
         rms_velocity=[vi_rms, vi_rms, vi_rms],
-        directed_velocity=[-cfg.v_drift, 0.0, 0.0],
+        directed_velocity=[cfg.v_drift, 0.0, 0.0],
     )
 
     stream_i = picmi.Species(
@@ -500,7 +478,6 @@ if __name__ == "__main__":
             density=cfg.n_stream,
             rms_velocity=[vi_rms, vi_rms, vi_rms],
             directed_velocity=[-cfg.v_drift, 0.0, 0.0],
-            fill_in=True
         )
         stream_bg = picmi.Species(
             particle_type="proton", name="stream_bg",
@@ -525,7 +502,7 @@ if __name__ == "__main__":
     print(f"[t sim] {t_sim * 1e6:.3e} us")
 
     print("[time needed]")
-    transits = t_sim * cfg.v_drift / (cfg.L / 2)
+    transits = t_sim * cfg.v_drift / (2 * cfg.L)  # full box crossings
     print(f"[transits] {transits}")
 
     field_diag = picmi.FieldDiagnostic(
@@ -546,7 +523,7 @@ if __name__ == "__main__":
     part_diag = picmi.ParticleDiagnostic(
         name="part_diag",
         period=PERIOD,
-        species=[stream_i],
+        species=[stream_i, stream_bg] if stream_bg else [stream_i],
         data_list=["x", "y", "z", "ux", "uy", "uz", "weighting"],
         warpx_format="openpmd",
         warpx_openpmd_backend="h5",
@@ -593,6 +570,31 @@ if __name__ == "__main__":
     sim.add_diagnostic(scraping_diag)
     sim.add_diagnostic(field_energy_reduced_diag)
     sim.add_diagnostic(particle_energy_reduced_diag)
+
+    # CUSTOM DIAGNOSTICS TO EVALUATE WHISTLER INSTABILITIES, FIELD PROBE
+    def line_probe(name, p0, p1, n_pts, period=1):
+        """FieldProbe on a straight line from p0 to p1 (metres), n_pts evenly spaced points.
+        Records Ex, Ey, Ez, Bx, By, Bz and |S| at each point every `period` steps.
+        interp_order=1 matches the linear particle shape used in the sim."""
+        return picmi.ReducedDiagnostic(
+            diag_type="FieldProbe", name=name, period=period,
+            probe_geometry="Line",
+            x_probe=p0[0],  y_probe=p0[1],  z_probe=p0[2],     # line start
+            x1_probe=p1[0], y1_probe=p1[1], z1_probe=p1[2],    # line end
+            resolution=n_pts,                                  # number of points on the line
+            interp_order=1,
+        )
+
+    # --- Field probes: every step, point spacing = dx (resolves grid-scale k) ---
+    # Axis: upstream -> cavity -> wake (wave echoes, box modes)
+    probe_axis   = line_probe("probe_axis",   (-cfg.L, 0.0, 0.0), (cfg.L, 0.0, 0.0), cfg.N + 1)
+    # Radial at the coil plane: centre -> wire (y = R_coil) -> side wall (stability corner)
+    probe_radial = line_probe("probe_radial", (0.0, 0.0, 0.0),    (0.0, cfg.L, 0.0), cfg.N // 2 + 1)
+    # Through the wire, parallel to the axis (highest |B| / lowest n region)
+    probe_wire   = line_probe("probe_wire",   (-cfg.L, cfg.R_coil, 0.0), (cfg.L, cfg.R_coil, 0.0), cfg.N + 1)
+
+    for p in (probe_axis, probe_radial, probe_wire):
+        sim.add_diagnostic(p)
 
     from pywarpx.callbacks import installafterstep
 
@@ -664,6 +666,10 @@ if __name__ == "__main__":
 
     def save_cusp_losses():
         if _rank != 0:
+            return
+        step = sim.extension.warpx.getistep(0)
+        # Save only at the dump cadence, plus once at the very end
+        if step % PERIOD != 0 and step != MAX_STEPS:
             return
         np.savez("diags/cusp_flux.npz",
                 times=np.asarray(_flux_t, dtype=float),

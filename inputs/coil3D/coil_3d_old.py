@@ -24,9 +24,9 @@ class SingleCoil3DConfig:
 
     # Stream params
     n_stream:   float = 1e18     # m^-3
-    v_drift:    float = 1.31e5      # m/s, magnitude (flow toward -x)
-    T_e_eV:     float = 1.84E+03 / 2      # electron fluid temperature
-    T_i_eV:     float = 1.84E+03 / 2       # ion thermal spread on injection
+    v_drift:    float = 1e5      # m/s, magnitude (flow toward -x)
+    T_e_eV:     float = 1000      # electron fluid temperature
+    T_i_eV:     float = 1000       # ion thermal spread on injection
 
     # Coil params (coil sits at x=0, axis along x)
     I:          float = 2.25e4       # A, reference current when using disk
@@ -42,7 +42,7 @@ class SingleCoil3DConfig:
     eta_coil:   float = 1.0e3      # coil island resistivity (Ohm·m)
     eta_H:      float = 9.0e-6     # hyper-resistivity (Ohm·m^3)
     n_floor_frac: float = 0.05     # n_floor as fraction of n_stream
-    substeps:   int   = 2         # B-field substeps
+    substeps:   int   = 100         # B-field substeps
     gamma:      float = 5/3         # electron pressure closure constant 
 
     # disk vs ring configuration
@@ -66,7 +66,7 @@ class SingleCoil3DConfig:
     n_floor:    float = field(init=False)   # absolute density floor
 
     # if wanting to test with no coil
-    no_coil:    bool = True
+    no_coil:    bool = False
 
     # whether to pre-fill with plasma population
     prefill: bool = False
@@ -156,8 +156,6 @@ class SingleCoil3DConfig:
         if self.no_coil:
             print("[WARNING] Coil turned off, free-flowing plasma regime.")
 
-        exit()
-
 if __name__ == "__main__":
 
     cfg = SingleCoil3DConfig()
@@ -194,6 +192,7 @@ if __name__ == "__main__":
         substeps=cfg.substeps,                           # dt_sub ≈ 3e-11 s; clears whistler CFL at peak |B| with ~3x margin
         A_external=None if cfg.no_coil else A_external,
         do_external_diva_cleaning=False,         # A is analytically div-free,
+        solve_electron_energy_equation=True,
     )
 
     vi_rms = np.sqrt(cfg.T_i_eV * sc.eV / cfg.m_i)
@@ -259,6 +258,7 @@ if __name__ == "__main__":
                     "J_displacement", # J_electron
                     "T_stream_i", 
                     "part_per_cell", 
+                    "Te", "Pe", # TE IN KELVIN, PE IN PASCAL
                     "divE", "divB"], # added divs for quality control/verification no funky stuff
         warpx_format="openpmd",
         warpx_openpmd_backend="h5",
